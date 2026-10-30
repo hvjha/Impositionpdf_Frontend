@@ -1420,16 +1420,9 @@ export default function ImpositionSection({
 
     // Set zero gap between individual box ups (butt-cut)
     setBoxGutterX(0);
-    if (interlockMode === 'INTERLOCKING' || interlockMode === 'DUTCH') {
-      const rawTuck = parseFloat(tuckFlapHeight) || (isInch ? 1.5 : 35);
-      const tuckMM = isInch ? rawTuck * 25.4 : (rawTuck < 5 ? rawTuck * 25.4 : rawTuck);
-      const nest0 = isInch ? Math.round((-tuckMM / 25.4) * 100) / 100 : Math.round(-tuckMM * 10) / 10;
-      setBoxGutterY(nest0);
-      setBoxGuttersLinked(false);
-    } else {
-      setBoxGutterY(0);
-      setBoxGuttersLinked(true);
-    }
+    setBoxGutterY(0);
+    setBoxGuttersLinked(true);
+    setInterlockMode('STANDARD');
     setInterlockShiftX(0);
     setInterlockShiftY(0);
 
@@ -1447,7 +1440,7 @@ export default function ImpositionSection({
 
     setMarginDetectionResult({
       success: true,
-      msg: `✨ Zero Gaps & Tight CAD Pack Applied! 1-Up content footprint: ${effWDisp} × ${effHDisp}. Set zero box gap & 0.25" sheet margins all around.`
+      msg: `✨ Zero Gap Butt-Cut Applied! 1-Up content footprint: ${effWDisp} × ${effHDisp}. Set zero box gap & 0.25" sheet margins all around.`
     });
     setDetectingMargins(false);
   };
@@ -1512,20 +1505,15 @@ export default function ImpositionSection({
     setTrimTop(trimmedTop);
     setTrimBottom(trimmedBot);
 
-    // Calculate strict 3.0 mm (0.118") tuck flap nesting
-    const rawTuck = parseFloat(tuckFlapHeight) || (isInch ? 1.5 : 35);
-    const tuckMM = isInch ? rawTuck * 25.4 : (rawTuck < 5 ? rawTuck * 25.4 : rawTuck);
-    const clearanceMM = 3.0; // exact 3.0 mm die clearance
-    const nestY_MM = -Math.max(0, tuckMM - clearanceMM);
-    const nestY = isInch ? Math.round((nestY_MM / 25.4) * 100) / 100 : Math.round(nestY_MM * 10) / 10;
+    // Exact uniform 3.0 mm (0.118") die gap in both X and Y
     const g3 = isInch ? 0.118 : 3.0;
 
     setBoxGutterX(g3);
-    setBoxGutterY(nestY);
-    setBoxGuttersLinked(false);
+    setBoxGutterY(g3);
+    setBoxGuttersLinked(true);
 
-    // Set INTERLOCKING mode
-    setInterlockMode('INTERLOCKING');
+    // Keep STANDARD 0° uniform orientation
+    setInterlockMode('STANDARD');
     setInterlockShiftX(0);
     setInterlockShiftY(0);
     setLayoutShiftX(0);
@@ -1543,7 +1531,124 @@ export default function ImpositionSection({
     const effWDisp = isInch ? `${(effW / 25.4).toFixed(2)}"` : `${effW} mm`;
     const effHDisp = isInch ? `${(effH / 25.4).toFixed(2)}"` : `${effH} mm`;
 
-    // Ensure sheet accommodates the 4-up 3mm nested layout
+    // Ensure sheet accommodates the 4-up 3mm layout
+    const c = Math.max(1, parseInt(boxCols, 10) || 2);
+    const r = Math.max(1, parseInt(boxRows, 10) || 2);
+    const reqW = c * effW + (c - 1) * 3.0 + qMargin * 2;
+    const reqH = r * effH + (r - 1) * 3.0 + qMargin * 2;
+    const curW = parseFloat(sheetWidth) || 0;
+    const curH = parseFloat(sheetHeight) || 0;
+    if (curW < reqW - 1 || curH < reqH - 1) {
+      const best = findMinimumSheetSize(reqW, reqH, sheetOrientation);
+      if (best) {
+        setSheetPreset(best.name);
+        setSheetWidth(best.width);
+        setSheetHeight(best.height);
+        setSheetOrientation(best.orientation);
+        setCustomSheet(best.isCustom);
+      }
+    }
+
+    setMarginDetectionResult({
+      success: true,
+      msg: `✨ Strict 3.0 mm Die Gap Applied! 1-Up content footprint: ${effWDisp} × ${effHDisp}. Exact 3.0 mm knife clearance between all cartons uniformly in X & Y.`
+    });
+    setDetectingMargins(false);
+  };
+
+  const handleAutoCADInterlock = async () => {
+    setDetectingMargins(true);
+    setMarginDetectionResult(null);
+    setRemoveWhiteSpace(true);
+    const isInch = packagingUnit === 'inch';
+    const roundFactor = isInch ? 100 : 10;
+    const factor = isInch ? 1 / 25.4 : 1;
+    const hMM = (parseFloat(headerTrimHeight) || (isInch ? 0.75 : 20.0)) * (isInch ? 25.4 : 1);
+
+    let targetBox = detectedArtBox;
+
+    if (!targetBox && jobId) {
+      try {
+        const res = await detectArtworkMargins(jobId);
+        if (res.success && res.detected && res.margins) {
+          targetBox = res.margins;
+          if (res.dielineMargins) {
+            targetBox.dielineOnly = res.dielineMargins;
+          }
+        }
+      } catch (err) {
+        console.error("Failed to detect margins in 180 interlock:", err);
+      }
+    }
+
+    let trimmedTop = 0, trimmedBot = 0, trimmedLeft = 0, trimmedRight = 0;
+
+    if (targetBox) {
+      trimmedBot = Math.round(targetBox.bottomMM * factor * roundFactor) / roundFactor;
+      trimmedLeft = Math.round(targetBox.leftMM * factor * roundFactor) / roundFactor;
+      trimmedRight = Math.round(targetBox.rightMM * factor * roundFactor) / roundFactor;
+
+      if (trimHeader && targetBox.dielineOnly) {
+        trimmedTop = Math.round(targetBox.dielineOnly.topMM * factor * roundFactor) / roundFactor;
+      } else if (trimHeader) {
+        trimmedTop = Math.round((targetBox.topMM + hMM) * factor * roundFactor) / roundFactor;
+      } else {
+        trimmedTop = Math.round(targetBox.topMM * factor * roundFactor) / roundFactor;
+      }
+    } else {
+      const srcW = isInch ? (sourcePdfPageWidthMM / 25.4) : sourcePdfPageWidthMM;
+      const srcH = isInch ? (sourcePdfPageHeightMM / 25.4) : sourcePdfPageHeightMM;
+      const flatW = boxFlatDimensions.flatW;
+      const flatH = boxFlatDimensions.flatH;
+      const diffW = Math.max(0, srcW - flatW);
+      const diffH = Math.max(0, srcH - flatH);
+      trimmedLeft = Math.round((diffW / 2) * roundFactor) / roundFactor;
+      trimmedRight = trimmedLeft;
+      trimmedTop = Math.round((diffH / 2) * roundFactor) / roundFactor;
+      trimmedBot = trimmedTop;
+    }
+
+    setTrimLeft(trimmedLeft);
+    setTrimRight(trimmedRight);
+    setTrimTop(trimmedTop);
+    setTrimBottom(trimmedBot);
+
+    // Calculate strict 3.0 mm (0.118") flap nesting
+    const rawTuck = parseFloat(tuckFlapHeight) || (isInch ? 1.5 : 35);
+    const tuckMM = isInch ? rawTuck * 25.4 : (rawTuck < 5 ? rawTuck * 25.4 : rawTuck);
+    const clearanceMM = 3.0; // exact 3.0 mm die clearance
+    const nestY_MM = -Math.max(0, tuckMM - clearanceMM);
+    const nestY = isInch ? Math.round((nestY_MM / 25.4) * 100) / 100 : Math.round(nestY_MM * 10) / 10;
+    const g3 = isInch ? 0.118 : 3.0;
+
+    setBoxGutterX(g3);
+    setBoxGutterY(nestY);
+    setBoxGuttersLinked(false);
+
+    // Set INTERLOCKING mode (alternating 180° rows)
+    setInterlockMode('INTERLOCKING');
+
+    // Calculate panel shift for tuck-in cartons (so tuck flap fits into opposing valley)
+    const panelW = parseFloat(boxWidth) || 0;
+    const shiftXVal = panelW > 0 ? panelW : 0;
+    setInterlockShiftX(shiftXVal);
+    setInterlockShiftY(0);
+    setLayoutShiftX(0);
+    setLayoutShiftY(0);
+
+    // Apply 0.25" (6.35 mm) sheet margins all around
+    const qMargin = 6.35;
+    setMarginTop(qMargin);
+    setMarginBottom(qMargin);
+    setMarginLeft(qMargin);
+    setMarginRight(qMargin);
+
+    const effW = Math.max(1, Math.round((sourcePdfPageWidthMM - (trimmedLeft + trimmedRight) * (isInch ? 25.4 : 1)) * 10) / 10);
+    const effH = Math.max(1, Math.round((sourcePdfPageHeightMM - (trimmedTop + trimmedBot) * (isInch ? 25.4 : 1)) * 10) / 10);
+    const effWDisp = isInch ? `${(effW / 25.4).toFixed(2)}"` : `${effW} mm`;
+    const effHDisp = isInch ? `${(effH / 25.4).toFixed(2)}"` : `${effH} mm`;
+
+    // Ensure sheet accommodates the nested layout
     const c = Math.max(1, parseInt(boxCols, 10) || 2);
     const r = Math.max(1, parseInt(boxRows, 10) || 2);
     const reqW = c * effW + (c - 1) * 3.0 + qMargin * 2;
@@ -1563,7 +1668,7 @@ export default function ImpositionSection({
 
     setMarginDetectionResult({
       success: true,
-      msg: `✨ Strict 3.0 mm Interlock Nesting Applied! 1-Up content footprint: ${effWDisp} × ${effHDisp}. Opposing tuck flaps interlock with exact 3.0 mm clearance.`
+      msg: `✨ 180° CAD Interlock Applied! 1-Up content footprint: ${effWDisp} × ${effHDisp}. Alternating rows rotated 180° & nested with exact 3.0 mm die clearance.`
     });
     setDetectingMargins(false);
   };
@@ -3621,11 +3726,22 @@ export default function ImpositionSection({
                     type="button"
                     onClick={handleTightFit3mm}
                     disabled={detectingMargins}
-                    className="px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-blue-600 via-indigo-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white font-mono text-[10px] font-bold flex items-center gap-1 shadow-sm transition-all cursor-pointer disabled:opacity-50"
-                    title="Tight fit content with 3.0 mm (0.118 in) in-between gap, 180° interlocking alternating rows, and 0.25 in sheet margins"
+                    className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-teal-600 via-cyan-600 to-blue-600 hover:from-teal-500 hover:to-blue-500 text-white font-mono text-xs font-bold flex items-center gap-1.5 shadow-md shadow-cyan-500/20 transition-all cursor-pointer disabled:opacity-50 hover:scale-[1.02] active:scale-[0.98]"
+                    title="Tight Fit: removes all blank margins, sets exact 3.0 mm (0.118 in) uniform knife clearance between all cartons, and 0.25 in sheet margins"
                   >
-                    <Sparkles className="w-3 h-3 text-cyan-200" />
-                    <span>{detectingMargins ? 'Fitting...' : 'Tight Fit (3mm Interlock)'}</span>
+                    <Sparkles className="w-3.5 h-3.5 text-cyan-200" />
+                    <span>{detectingMargins ? 'Fitting...' : '📐 Tight Fit (3.0 mm Die Gap)'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleAutoCADInterlock}
+                    disabled={detectingMargins}
+                    className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 via-purple-600 to-blue-600 hover:from-indigo-500 hover:to-blue-500 text-white font-mono text-xs font-bold flex items-center gap-1.5 shadow-md shadow-indigo-500/20 transition-all cursor-pointer disabled:opacity-50 hover:scale-[1.02] active:scale-[0.98]"
+                    title="180° CAD Interlock: rotates alternating rows 180° and nests flaps with exact 3.0 mm die clearance"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-200" />
+                    <span>{detectingMargins ? 'Nesting...' : '🔄 180° CAD Interlock (3mm)'}</span>
                   </button>
 
                   <button
