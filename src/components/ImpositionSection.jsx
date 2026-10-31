@@ -2016,6 +2016,11 @@ export default function ImpositionSection({
     }
   };
 
+  const hasManualDrag = isBoxMode && (
+    Object.keys(upOffsets || {}).some(k => Boolean(upOffsets[k]?.x || upOffsets[k]?.y)) ||
+    Boolean(layoutShiftX || layoutShiftY)
+  );
+
   return (
     <div className="w-full max-w-[1920px] mx-auto py-1 px-1 sm:px-2 space-y-3 font-sans">
       {/* ─── Compact Glass Control Header Bar ────────────────────────────── */}
@@ -2029,6 +2034,12 @@ export default function ImpositionSection({
           <span className="text-xs text-slate-400 font-mono hidden md:inline">
             {totalBookPages} Pages • {activePreset.label} ({columns}×{rows}) • {sheetWidth}×{sheetHeight}mm Sheet
           </span>
+          {hasManualDrag && (
+            <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-500/20 border border-amber-400/60 text-amber-300 text-xs font-mono font-bold shadow-sm animate-pulse">
+              <Move className="w-3.5 h-3.5 text-amber-400" />
+              <span>🖐️ MANUAL IMPOSITION</span>
+            </span>
+          )}
         </div>
 
         {/* Center: Part Mode Switcher (Book Text vs Cover vs Box Studio) */}
@@ -5277,21 +5288,51 @@ export default function ImpositionSection({
             </div>
           )}
 
+          {/* Manual Imposition Active Notice Banner */}
+          {hasManualDrag && (
+            <div className="p-3.5 rounded-xl bg-gradient-to-r from-amber-950/80 via-slate-900 to-amber-950/80 border border-amber-500/60 text-amber-200 text-xs font-mono flex items-center justify-between gap-3 shadow-lg">
+              <div className="flex items-center gap-2.5">
+                <Move className="w-4 h-4 text-amber-400 shrink-0" />
+                <div>
+                  <span className="font-bold text-white text-xs block">🖐️ Manual Imposition Mode Active</span>
+                  <span className="text-[11px] text-amber-300/80">
+                    Individual ups have been drag-repositioned. Clicking Impose will generate your custom manual placement.
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setUpOffsets({});
+                  setLayoutShiftX(0);
+                  setLayoutShiftY(0);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 text-[10px] font-bold shrink-0 transition-all cursor-pointer flex items-center gap-1"
+                title="Reset all dragged ups back to standard auto-grid alignment"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Reset to Grid</span>
+              </button>
+            </div>
+          )}
+
           {/* ─── Execute Imposition CTA ───────────────────────────────────── */}
           <button
             onClick={handleRunImposition}
             disabled={imposing}
             className={`w-full py-3.5 px-4 rounded-2xl font-bold font-mono text-xs tracking-wider uppercase transition-all shadow-xl flex items-center justify-center gap-2 cursor-pointer ${partMode === 'COVER'
                 ? 'bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-white shadow-amber-500/20'
-                : partMode === 'BOX'
-                  ? 'bg-gradient-to-r from-emerald-500 via-teal-600 to-cyan-600 hover:from-emerald-400 hover:to-teal-500 text-white shadow-emerald-500/30'
-                  : 'bg-gradient-to-r from-cyan-500 via-blue-600 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white shadow-cyan-500/30 glass-glow-cyan'
+                : hasManualDrag
+                  ? 'bg-gradient-to-r from-amber-500 via-orange-600 to-amber-600 hover:from-amber-400 hover:to-orange-500 text-white shadow-amber-500/30'
+                  : partMode === 'BOX'
+                    ? 'bg-gradient-to-r from-emerald-500 via-teal-600 to-cyan-600 hover:from-emerald-400 hover:to-teal-500 text-white shadow-emerald-500/30'
+                    : 'bg-gradient-to-r from-cyan-500 via-blue-600 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white shadow-cyan-500/30 glass-glow-cyan'
               } disabled:opacity-50 disabled:pointer-events-none`}
           >
             {imposing ? (
               <>
                 <span className="w-4 h-4 rounded-full border-2 border-white/30 border-t-white animate-spin" />
-                <span>Processing Prepress Imposition...</span>
+                <span>{hasManualDrag ? 'Processing Manual Imposition...' : 'Processing Prepress Imposition...'}</span>
               </>
             ) : (
               <>
@@ -5299,9 +5340,11 @@ export default function ImpositionSection({
                 <span>
                   {partMode === 'COVER'
                     ? 'Generate Cover Spread'
-                    : partMode === 'BOX'
-                      ? `Impose ${boxMetrics.boxesPerSheet * totalBookPages} Boxes (${totalBookPages} Sheets × ${boxMetrics.boxesPerSheet}-Up)`
-                      : `Impose ${totalSignatures} Book Signatures`}
+                    : hasManualDrag
+                      ? `🖐️ Impose (Manual Imposition - ${boxMetrics.boxesPerSheet * totalBookPages} Boxes Drag Layout)`
+                      : partMode === 'BOX'
+                        ? `Impose ${boxMetrics.boxesPerSheet * totalBookPages} Boxes (${totalBookPages} Sheets × ${boxMetrics.boxesPerSheet}-Up)`
+                        : `Impose ${totalSignatures} Book Signatures`}
                 </span>
                 <ArrowRight className="w-4 h-4" />
               </>
@@ -5314,14 +5357,22 @@ export default function ImpositionSection({
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-                  <span className="font-bold text-white text-sm">Imposition Complete!</span>
+                  <span className="font-bold text-white text-sm">
+                    {hasManualDrag ? '🖐️ Manual Imposition Complete!' : 'Imposition Complete!'}
+                  </span>
                 </div>
                 <span className="text-[10px] bg-emerald-900/80 text-emerald-300 px-2 py-0.5 rounded border border-emerald-700 font-bold">
-                  {parseFloat(boxGutterX) === 0 ? 'ZERO GAPS (BUTT-CUT)' : `${boxGutterX}${packagingUnit === 'inch' ? '"' : ' mm'} DIE GAP`}
+                  {hasManualDrag
+                    ? 'MANUAL DRAG PLACEMENT'
+                    : parseFloat(boxGutterX) === 0
+                      ? 'ZERO GAPS (BUTT-CUT)'
+                      : `${boxGutterX}${packagingUnit === 'inch' ? '"' : ' mm'} DIE GAP`}
                 </span>
               </div>
               <p className="text-[11px] text-slate-300 m-0">
-                Imposed press sheet generated with high-precision die clearance. Ready for proofing and platemaking.
+                {hasManualDrag
+                  ? 'Imposed press sheet generated with your exact custom manual drag positions. Ready for proofing and platemaking.'
+                  : 'Imposed press sheet generated with high-precision die clearance. Ready for proofing and platemaking.'}
               </p>
               <div className="flex items-center gap-2 pt-1">
                 <button
