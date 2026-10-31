@@ -2016,7 +2016,8 @@ export default function ImpositionSection({
     }
   };
 
-  const hasManualDrag = isBoxMode && (
+  const isBoxModeActive = partMode === 'BOX';
+  const hasManualDrag = isBoxModeActive && (
     Object.keys(upOffsets || {}).some(k => Boolean(upOffsets[k]?.x || upOffsets[k]?.y)) ||
     Boolean(layoutShiftX || layoutShiftY)
   );
