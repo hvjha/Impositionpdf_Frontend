@@ -2233,17 +2233,31 @@ export default function SheetPreview({
 
                 return (
                   <g key={`box-gap-v-${i}`} className="inter-box-gap-v">
-                    {/* Soft emerald highlight strip showing exact inter-box gap */}
-                    <rect
-                      x={xStart}
-                      y={y1}
-                      width={xEnd - xStart}
-                      height={boxLayout.gy}
-                      fill="rgba(16, 185, 129, 0.15)"
-                      stroke="#10B981"
-                      strokeWidth="0.25"
-                      strokeDasharray="1 1"
-                    />
+                    {/* Highlight strip showing exact inter-box gap or nesting overlap */}
+                    {boxLayout.gy > 0 && (
+                      <rect
+                        x={xStart}
+                        y={y1}
+                        width={Math.max(0, xEnd - xStart)}
+                        height={boxLayout.gy}
+                        fill="rgba(16, 185, 129, 0.15)"
+                        stroke="#10B981"
+                        strokeWidth="0.25"
+                        strokeDasharray="1 1"
+                      />
+                    )}
+                    {boxLayout.gy < 0 && (
+                      <rect
+                        x={xStart}
+                        y={y2}
+                        width={Math.max(0, xEnd - xStart)}
+                        height={Math.abs(boxLayout.gy)}
+                        fill="rgba(99, 102, 241, 0.15)"
+                        stroke="#6366F1"
+                        strokeWidth="0.25"
+                        strokeDasharray="1 1"
+                      />
+                    )}
                     {/* Dimension Line & Badge */}
                     <line x1={midX} y1={y1} x2={midX} y2={y2} stroke="#10B981" strokeWidth="0.35" />
                     <line x1={midX - 2.5} y1={y1} x2={midX + 2.5} y2={y1} stroke="#10B981" strokeWidth="0.35" />

@@ -20,6 +20,7 @@ import {
   Sliders,
   CheckCircle2,
   RotateCw,
+  RefreshCw,
   Compass,
   MoveHorizontal,
   MoveVertical,
