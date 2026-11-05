@@ -77,6 +77,23 @@ export async function uploadPdfFile(file) {
 }
 
 /**
+ * Upload Multiple PDF Files for Gang Run (automatically merges into combo job)
+ */
+export async function uploadGangPdfFiles(files) {
+  const formData = new FormData();
+  Array.from(files).forEach((f) => {
+    formData.append('files', f);
+  });
+
+  const response = await fetch(`${API_BASE_URL}/pdfs/upload-gang`, {
+    method: 'POST',
+    body: formData,
+  });
+
+  return handleResponse(response, 'Gang Run PDF Upload & Merge failed');
+}
+
+/**
  * Get Job History (Dual: Upload History & Output History)
  */
 export async function getJobHistory() {

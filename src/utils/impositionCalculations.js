@@ -9,9 +9,10 @@
  */
 
 export const STANDARD_PRESS_SHEETS = [
+  { name: '20×23"', widthIn: 20, heightIn: 23, widthMM: 508.0, heightMM: 584.2, tech: 'OFFSET', label: '20 × 23" (508 × 584 mm) • Compact Packaging Press' },
+  { name: '20×26"', widthIn: 20, heightIn: 26, widthMM: 508.0, heightMM: 660.4, tech: 'OFFSET', label: '20 × 26" (508 × 660 mm) • Half-Size Offset' },
   { name: '20×28"', widthIn: 20, heightIn: 28, widthMM: 508.0, heightMM: 711.2, tech: 'OFFSET', label: '20 × 28" (508 × 711 mm) • Packaging Press' },
   { name: '20×30"', widthIn: 20, heightIn: 30, widthMM: 508.0, heightMM: 762.0, tech: 'OFFSET', label: '20 × 30" (508 × 762 mm) • Carton Press' },
-  { name: '20×26"', widthIn: 20, heightIn: 26, widthMM: 508.0, heightMM: 660.4, tech: 'OFFSET', label: '20 × 26" (508 × 660 mm) • Half-Size Offset' },
   { name: '23×36"', widthIn: 23, heightIn: 36, widthMM: 584.2, heightMM: 914.4, tech: 'OFFSET', label: '23 × 36" (584 × 914 mm) • Offset 8-up' },
   { name: '25×38"', widthIn: 25, heightIn: 38, widthMM: 635.0, heightMM: 965.2, tech: 'OFFSET', label: '25 × 38" (635 × 965 mm) • Book & Offset' },
   { name: '28×40"', widthIn: 28, heightIn: 40, widthMM: 711.2, heightMM: 1016.0, tech: 'OFFSET', label: '28 × 40" (711 × 1016 mm) • Full-Size Offset' },

@@ -12,9 +12,11 @@ import {
   Scissors,
   Sparkles,
   Package,
-  BookOpen
+  BookOpen,
+  Layers,
+  Trash2
 } from 'lucide-react';
-import { uploadPdfFile, analyzePdfJob } from '../services/api';
+import { uploadPdfFile, uploadGangPdfFiles, analyzePdfJob } from '../services/api';
 import ProductAndSheetModal from './ProductAndSheetModal';
 
 export default function UploadSection({ 
@@ -24,6 +26,7 @@ export default function UploadSection({
   onOpenGangModal = null
 }) {
   const [file, setFile] = useState(null);
+  const [selectedFiles, setSelectedFiles] = useState([]); // Array of File objects (supports 2-4 files)
   const [uploading, setUploading] = useState(false);
   const [uploadProgressText, setUploadProgressText] = useState('Fast Ingesting Source PDF...');
   const [error, setError] = useState(null);
@@ -45,62 +48,96 @@ export default function UploadSection({
     }
   };
 
+  const processIncomingFiles = (incomingList) => {
+    const pdfs = Array.from(incomingList || []).filter(
+      f => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+    );
+
+    if (pdfs.length === 0) {
+      setError('Please drop or select valid PDF file(s) (.pdf)');
+      return;
+    }
+
+    setError(null);
+    setSelectedFiles(pdfs);
+    setFile(pdfs[0]);
+  };
+
   const handleDrop = (e) => {
     e.preventDefault();
     e.stopPropagation();
     setDragActive(false);
 
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      const selectedFile = e.dataTransfer.files[0];
-      if (selectedFile.type === 'application/pdf') {
-        setFile(selectedFile);
-        setError(null);
-      } else {
-        setError('Please drop a valid PDF file (.pdf)');
-      }
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      processIncomingFiles(e.dataTransfer.files);
     }
   };
 
   const handleFileChange = (e) => {
-    if (e.target.files && e.target.files[0]) {
-      const selectedFile = e.target.files[0];
-      if (selectedFile.type === 'application/pdf') {
-        setFile(selectedFile);
-        setError(null);
-      } else {
-        setError('Only PDF files are supported.');
-      }
+    if (e.target.files && e.target.files.length > 0) {
+      processIncomingFiles(e.target.files);
     }
   };
 
+  const handleRemoveFile = (indexToRemove, e) => {
+    e.stopPropagation();
+    const updated = selectedFiles.filter((_, idx) => idx !== indexToRemove);
+    setSelectedFiles(updated);
+    setFile(updated.length > 0 ? updated[0] : null);
+  };
+
   const handleUpload = async () => {
-    if (!file) return;
+    if (!file && selectedFiles.length === 0) return;
     setUploading(true);
-    setUploadProgressText('Uploading & Ingesting PDF file...');
     setError(null);
 
+    const isGangBatch = selectedFiles.length > 1;
+
     try {
-      const res = await uploadPdfFile(file);
-      if (res.success && res.job) {
-        setUploadedJob(res.job);
+      if (isGangBatch) {
+        // Multi-file gang run: upload & merge 2-4 files into a single composite job
+        setUploadProgressText(`Uploading & merging ${selectedFiles.length} PDF artworks into Gang Run...`);
+        const res = await uploadGangPdfFiles(selectedFiles);
 
-        // Instantly perform preflight analysis to detect finished dimensions
-        setUploadProgressText('Inspecting finished dimensions & boxes...');
-        let analysisData = null;
-        try {
-          const analysisRes = await analyzePdfJob(res.job.jobId);
-          if (analysisRes?.success && analysisRes?.job?.analysis) {
-            analysisData = analysisRes.job.analysis;
-            setUploadedAnalysis(analysisData);
+        if (res.success && res.job) {
+          setUploadedJob(res.job);
+          setUploadedAnalysis(res.analysis || res.job.analysis);
+
+          if (onOpenGangModal) {
+            onOpenGangModal({
+              job: res.job,
+              analysis: res.analysis || res.job.analysis,
+              gangFiles: res.gangFiles || []
+            });
+          } else {
+            onUploadSuccess(res.job, selectedFiles[0], { multiPageGang: true });
           }
-        } catch {
-          // If analysis has a minor hiccup, proceed gracefully with fallback dimensions
+        } else {
+          throw new Error(res.message || 'Multi-file gang run upload failed.');
         }
-
-        // Open the user-friendly Product & Sheet Optimizer modal
-        setIsSetupModalOpen(true);
       } else {
-        throw new Error(res.message || 'Upload failed');
+        // Single PDF upload workflow
+        setUploadProgressText('Uploading & Ingesting PDF file...');
+        const res = await uploadPdfFile(selectedFiles[0] || file);
+        if (res.success && res.job) {
+          setUploadedJob(res.job);
+
+          setUploadProgressText('Inspecting finished dimensions & boxes...');
+          let analysisData = null;
+          try {
+            const analysisRes = await analyzePdfJob(res.job.jobId);
+            if (analysisRes?.success && analysisRes?.job?.analysis) {
+              analysisData = analysisRes.job.analysis;
+              setUploadedAnalysis(analysisData);
+            }
+          } catch {
+            // Graceful fallback
+          }
+
+          setIsSetupModalOpen(true);
+        } else {
+          throw new Error(res.message || 'Upload failed');
+        }
       }
     } catch (err) {
       setError(err.message || 'Failed to upload PDF file to backend.');
@@ -118,7 +155,7 @@ export default function UploadSection({
   };
 
   const formatBytes = (bytes) => {
-    if (bytes === 0) return '0 Bytes';
+    if (!bytes || bytes === 0) return '0 Bytes';
     const k = 1024;
     const sizes = ['Bytes', 'KB', 'MB', 'GB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
@@ -129,27 +166,27 @@ export default function UploadSection({
     <div className="w-full max-w-4xl mx-auto py-8 px-4">
       <div className="text-center mb-8">
         <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-cyan-950/60 border border-cyan-800/50 text-cyan-300 text-xs font-mono font-medium mb-3">
-          <Zap className="w-3.5 h-3.5" /> PHASE 1: PRODUCTION PDF INGESTION
+          <Zap className="w-3.5 h-3.5" /> PHASE 1: PRODUCTION PDF INGESTION & GANG RUN
         </div>
         <h2 className="text-2xl font-bold text-white tracking-tight m-0">
-          Upload Source Artwork & Dielines
+          Upload Artwork & Dielines (Single or Multi-File Gang)
         </h2>
         <p className="text-sm text-slate-400 mt-2 max-w-xl mx-auto">
-          Upload high-resolution PDF artwork for automated preflight analysis, trim/bleed box extraction, crop correction, and sheet imposition layout.
+          Upload 1 PDF or select 2–4 different box artworks to automatically combine them into a high-utility Gang Run press sheet with 3.0 mm spacing.
         </p>
       </div>
 
-      {/* Drag and Drop Zone */}
+      {/* Upload Box Container */}
       <div
         onDragEnter={handleDrag}
         onDragOver={handleDrag}
         onDragLeave={handleDrag}
         onDrop={handleDrop}
         onClick={() => fileInputRef.current?.click()}
-        className={`relative cursor-pointer rounded-2xl border-2 border-dashed p-10 text-center transition-all ${
+        className={`relative cursor-pointer rounded-2xl border-2 border-dashed p-8 text-center transition-all ${
           dragActive
             ? 'border-cyan-400 bg-cyan-950/40 shadow-xl shadow-cyan-500/20 glass-glow-cyan'
-            : file
+            : selectedFiles.length > 0
             ? 'border-emerald-500/60 bg-emerald-950/30'
             : 'border-white/10 hover:border-cyan-400/60 glass-panel hover:bg-slate-800/50'
         }`}
@@ -158,35 +195,78 @@ export default function UploadSection({
           ref={fileInputRef}
           type="file"
           accept="application/pdf"
+          multiple
           onChange={handleFileChange}
           className="hidden"
         />
 
         <div className="w-16 h-16 rounded-2xl bg-[#1A2538] border border-[#2B3B57] flex items-center justify-center mx-auto mb-4 text-cyan-400 shadow-inner">
-          <UploadCloud className="w-8 h-8" />
+          {selectedFiles.length > 1 ? (
+            <Layers className="w-8 h-8 text-emerald-400" />
+          ) : (
+            <UploadCloud className="w-8 h-8" />
+          )}
         </div>
 
-        {!file ? (
+        {selectedFiles.length === 0 ? (
           <>
             <p className="text-base font-semibold text-slate-200 m-0">
-              Drag & drop your PDF file here, or <span className="text-cyan-400 underline">browse</span>
+              Drag & drop your PDF file(s) here, or <span className="text-cyan-400 underline">browse</span>
             </p>
             <p className="text-xs text-slate-400 mt-2">
-              Supports single-page & multi-page PDF files up to 2 GB
+              Supports single PDF or <strong>select 2–4 files at once</strong> for instant Gang Run Imposition
             </p>
           </>
-        ) : (
+        ) : selectedFiles.length === 1 ? (
           <div className="flex flex-col items-center">
-            <div className="flex items-center gap-3 bg-[#1A2436] border border-[#2B3B56] px-4 py-3 rounded-xl max-w-md w-full mb-3 text-left">
+            <div className="flex items-center gap-3 bg-[#1A2436] border border-[#2B3B56] px-4 py-3 rounded-xl max-w-md w-full mb-2 text-left">
               <FileText className="w-8 h-8 text-cyan-400 shrink-0" />
               <div className="flex-1 overflow-hidden">
-                <p className="text-sm font-bold text-white truncate m-0">{file.name}</p>
-                <p className="text-xs text-slate-400 m-0 font-mono">{formatBytes(file.size)}</p>
+                <p className="text-sm font-bold text-white truncate m-0">{selectedFiles[0].name}</p>
+                <p className="text-xs text-slate-400 m-0 font-mono">{formatBytes(selectedFiles[0].size)}</p>
               </div>
               <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
             </div>
             <p className="text-xs text-cyan-300 font-medium">
-              Click to replace file or proceed with upload below
+              Click to replace or add more files for Gang Run
+            </p>
+          </div>
+        ) : (
+          <div className="flex flex-col items-center w-full max-w-lg mx-auto">
+            <div className="flex items-center gap-2 mb-3 bg-emerald-500/20 border border-emerald-500/40 px-3 py-1 rounded-full text-xs font-mono text-emerald-300 font-bold">
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>MULTI-FILE GANG RUN DETECTED ({selectedFiles.length} FILES)</span>
+            </div>
+
+            <div className="space-y-2 w-full max-h-[160px] overflow-y-auto pr-1 text-left">
+              {selectedFiles.map((f, idx) => (
+                <div
+                  key={`${f.name}-${idx}`}
+                  className="flex items-center justify-between gap-2 bg-[#1A2436] border border-emerald-500/30 px-3 py-2 rounded-lg text-xs font-mono"
+                >
+                  <div className="flex items-center gap-2 overflow-hidden">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                    <span className="text-slate-200 font-bold truncate max-w-[280px]" title={f.name}>
+                      {f.name}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-slate-400 text-[10px]">{formatBytes(f.size)}</span>
+                    <button
+                      type="button"
+                      onClick={(e) => handleRemoveFile(idx, e)}
+                      className="text-slate-500 hover:text-rose-400 p-0.5 rounded cursor-pointer transition-all"
+                      title="Remove file"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <p className="text-[11px] text-cyan-300 mt-3 font-medium">
+              Click area to select different files or proceed below to merge & optimize sheet layout
             </p>
           </div>
         )}
@@ -201,20 +281,28 @@ export default function UploadSection({
       )}
 
       {/* Action Buttons */}
-      <div className="mt-6 flex justify-center">
+      <div className="mt-6 flex justify-center gap-3">
         <button
-          disabled={!file || uploading}
+          disabled={selectedFiles.length === 0 || uploading}
           onClick={handleUpload}
-          className={`flex items-center gap-2 px-8 py-3.5 rounded-xl font-bold text-sm tracking-wide transition-all shadow-lg ${
-            !file || uploading
+          className={`flex items-center gap-2 px-8 py-3.5 rounded-xl font-bold text-sm tracking-wide transition-all shadow-lg cursor-pointer ${
+            selectedFiles.length === 0 || uploading
               ? 'bg-[#1C2638] text-slate-500 cursor-not-allowed border border-[#2A3952]'
-              : 'bg-gradient-to-r from-cyan-500 via-blue-600 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white shadow-cyan-500/25 hover:scale-[1.02] cursor-pointer'
+              : selectedFiles.length > 1
+              ? 'bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-white shadow-emerald-500/25 hover:scale-[1.02]'
+              : 'bg-gradient-to-r from-cyan-500 via-blue-600 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white shadow-cyan-500/25 hover:scale-[1.02]'
           }`}
         >
           {uploading ? (
             <>
               <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
               <span>{uploadProgressText}</span>
+            </>
+          ) : selectedFiles.length > 1 ? (
+            <>
+              <Sparkles className="w-4 h-4 text-emerald-200" />
+              <span>Upload & Optimize Gang Run ({selectedFiles.length} Artworks)</span>
+              <ArrowRight className="w-4 h-4" />
             </>
           ) : (
             <>
@@ -227,7 +315,7 @@ export default function UploadSection({
           <button
             type="button"
             onClick={onOpenHistory}
-            className="flex items-center gap-2 px-5 py-3 rounded-xl font-semibold text-xs tracking-wide glass-card hover:bg-slate-800 text-slate-300 hover:text-white transition-all cursor-pointer ml-3"
+            className="flex items-center gap-2 px-5 py-3 rounded-xl font-semibold text-xs tracking-wide glass-card hover:bg-slate-800 text-slate-300 hover:text-white transition-all cursor-pointer"
           >
             <FolderArchive className="w-4 h-4 text-cyan-400" />
             <span>Browse Archives</span>
@@ -249,54 +337,23 @@ export default function UploadSection({
                   Independent CAD Canvas
                 </span>
               </h3>
-              <p className="text-xs text-slate-300 m-0 mt-0.5">
-                Draw cut & crease rules, add text labels, choose spot colors & fills, drag & resize shapes, and download vector SVG/JSON CAD—or optionally impose when ready.
+              <p className="text-xs text-slate-400 m-0 mt-0.5">
+                Launch the Keyline Designer to draft die cut keylines with flaps, notches, creases, and export CAD files.
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onOpenKeylineStudio}
-            className="px-4 py-2.5 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-white font-bold text-xs font-mono transition-all shadow-md shadow-fuchsia-600/30 flex items-center gap-2 shrink-0 cursor-pointer"
+            className="px-4 py-2 rounded-xl bg-fuchsia-600/20 hover:bg-fuchsia-600/40 border border-fuchsia-500/50 text-fuchsia-200 text-xs font-bold transition-all whitespace-nowrap cursor-pointer shadow-sm"
           >
-            <span>Open Keyline Studio</span>
-            <ArrowRight className="w-3.5 h-3.5" />
+            Open Keyline Designer 📐
           </button>
         </div>
       )}
 
-      {/* Feature Highlights */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-12">
-        <div className="p-4 rounded-xl glass-card text-left">
-          <div className="flex items-center gap-2 text-cyan-400 font-semibold text-xs mb-1 font-mono">
-            <HardDrive className="w-4 h-4" /> INSTANT STORAGE
-          </div>
-          <p className="text-xs text-slate-400 m-0">
-            Streams large PDFs in ~10ms with background cloud synchronization.
-          </p>
-        </div>
-
-        <div className="p-4 rounded-xl glass-card text-left">
-          <div className="flex items-center gap-2 text-emerald-400 font-semibold text-xs mb-1 font-mono">
-            <ShieldCheck className="w-4 h-4" /> PREFLIGHT INSPECTION
-          </div>
-          <p className="text-xs text-slate-400 m-0">
-            Extracts MediaBox, TrimBox, BleedBox, color spaces & embedded fonts.
-          </p>
-        </div>
-
-        <div className="p-4 rounded-xl glass-card text-left">
-          <div className="flex items-center gap-2 text-indigo-400 font-semibold text-xs mb-1 font-mono">
-            <Zap className="w-4 h-4" /> IMPOSITION ENGINE
-          </div>
-          <p className="text-xs text-slate-400 m-0">
-            Auto-calculates N-up grid placement with minimum press sheets (20×28", 20×30") & yield.
-          </p>
-        </div>
-      </div>
-
-      {/* ─── Production Setup & Sheet Yield Optimizer Modal ─────────────── */}
-      {isSetupModalOpen && (
+      {/* Post-Upload Product & Sheet Selection Modal */}
+      {isSetupModalOpen && uploadedJob && file && (
         <ProductAndSheetModal
           isOpen={isSetupModalOpen}
           onClose={() => setIsSetupModalOpen(false)}

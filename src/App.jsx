@@ -52,6 +52,17 @@ export default function App() {
 
   // ─── Multi-File Gang Run Modal State ────────────────────────────────────
   const [isGangModalOpen, setIsGangModalOpen] = useState(false);
+  const [gangModalData, setGangModalData] = useState(null);
+
+  const handleOpenGangModal = (data = null) => {
+    if (data?.job) {
+      setActiveJob(data.job);
+      if (data.analysis) setAnalysisData(data.analysis);
+      setGangModalData(data);
+      addLog('INFO', `Multi-File Gang Run active with ${data.gangFiles?.length || data.job?.pageCount || 2} artworks.`);
+    }
+    setIsGangModalOpen(true);
+  };
 
   // ─── Independent Keyline Drawing Studio State ───────────────────────────
   const [isKeylineStudioOpen, setIsKeylineStudioOpen] = useState(false);
@@ -298,7 +309,7 @@ export default function App() {
         onLogout={handleLogout}
         onOpenKeylineStudio={() => setIsKeylineStudioOpen((prev) => !prev)}
         isKeylineStudioOpen={isKeylineStudioOpen}
-        onOpenGangModal={() => setIsGangModalOpen(true)}
+        onOpenGangModal={handleOpenGangModal}
       />
 
       {/* 3-Column Layout Body */}
@@ -354,7 +365,7 @@ export default function App() {
                     onUploadSuccess={handleUploadSuccess}
                     onOpenHistory={() => setIsHistoryOpen(true)}
                     onOpenKeylineStudio={() => setIsKeylineStudioOpen(true)}
-                    onOpenGangModal={() => setIsGangModalOpen(true)}
+                    onOpenGangModal={handleOpenGangModal}
                   />
                 )}
 
@@ -411,7 +422,7 @@ export default function App() {
                     onOpenKeylineStudio={() => setIsKeylineStudioOpen(true)}
                     initialProductType={initialProductType}
                     initialSheetConfig={initialSheetConfig}
-                    onOpenGangModal={() => setIsGangModalOpen(true)}
+                    onOpenGangModal={handleOpenGangModal}
                   />
                 )}
 
@@ -454,10 +465,17 @@ export default function App() {
           <MultiFileGangModal
             isOpen={isGangModalOpen}
             onClose={() => setIsGangModalOpen(false)}
-            activeDocument={activeDocument}
-            analysisData={analysisData}
+            activeDocument={gangModalData?.job || activeJob || activeDocument}
+            analysisData={gangModalData?.analysis || analysisData}
+            initialGangFiles={gangModalData?.gangFiles || null}
             onApplyToStudio={(data) => {
               addLog('SUCCESS', `Multi-File Gang Plan applied: ${data.cols}×${data.rows} on ${data.sheetPreset} (${data.sheetWidth}×${data.sheetHeight}mm) with 3.0mm gaps.`);
+              if (data.activeJob || data.job) {
+                setActiveJob(data.activeJob || data.job);
+              }
+              if (data.analysisData || data.analysis) {
+                setAnalysisData(data.analysisData || data.analysis);
+              }
               if (data.sheetPreset) {
                 setInitialSheetConfig({
                   name: data.sheetPreset,
@@ -468,7 +486,17 @@ export default function App() {
                   gapX: data.gapX,
                   gapY: data.gapY,
                   upOffsets: data.upOffsets,
-                  multiPageGang: data.multiPageGang
+                  upRotations: data.upRotations,
+                  multiPageGang: data.multiPageGang,
+                  gangPlacements: data.gangPlacements,
+                  totalUps: data.totalUps,
+                  multiFiles: data.multiFiles,
+                  isGangJob: true,
+                  trimHeader: false,
+                  trimTop: 0,
+                  trimBottom: 0,
+                  trimLeft: 0,
+                  trimRight: 0
                 });
               }
               setInitialProductType('BOX');

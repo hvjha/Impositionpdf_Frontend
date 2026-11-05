@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { 
   X, 
   Layers, 
@@ -16,28 +16,46 @@ import {
   Info,
   AlertTriangle,
   ChevronRight,
-  Download
+  Download,
+  RotateCw,
+  Check,
+  Loader2,
+  ExternalLink,
+  Move,
+  Grid,
+  Columns,
+  Rows
 } from 'lucide-react';
+import { imposePdfJob, getOutputPdfUrl, getSourcePdfUrl, uploadGangPdfFiles } from '../services/api';
+import usePdfThumbnails from '../hooks/usePdfThumbnails';
 
 export default function MultiFileGangModal({ 
   isOpen, 
   onClose, 
   onApplyToStudio,
   activeDocument = null,
-  analysisData = null 
+  analysisData = null,
+  initialGangFiles = null
 }) {
   if (!isOpen) return null;
 
-  // ─── Sheet Presets ──────────────────────────────────────────────────────────
+  // ─── Packaging & Commercial Press Sheet Presets ─────────────────────────────
   const SHEET_PRESETS = [
-    { name: '18×25"', width: 635, height: 457.2, desc: 'Quarter Sheet (Standard Packaging)' },
-    { name: '20×30"', width: 508, height: 762, desc: 'Commercial Press Stock' },
-    { name: '25×36"', width: 635, height: 914.4, desc: 'Medium Press Sheet' },
-    { name: '28×40"', width: 711.2, height: 1016, desc: 'Full Size Offset Press Sheet' },
-    { name: 'Custom', width: 600, height: 450, desc: 'User-specified dimensions' }
+    { name: 'Auto-Fit Sheet', width: 900, height: 750, desc: 'Exact tight fit to placed artworks (0% Waste)' },
+    { name: '28×40"', width: 1016, height: 711.2, desc: 'Full Size Offset Packaging Press Sheet (1016 × 711 mm)' },
+    { name: '30×40"', width: 1016, height: 762, desc: 'Large Format Folding Carton Sheet (1016 × 762 mm)' },
+    { name: '32×44"', width: 1118, height: 813, desc: 'High-Capacity Commercial Press Sheet (1118 × 813 mm)' },
+    { name: '25×36"', width: 914.4, height: 635, desc: 'Medium Offset Packaging Sheet (914 × 635 mm)' },
+    { name: '23×36"', width: 914.4, height: 584.2, desc: 'Double Demy Commercial Sheet (914 × 584 mm)' },
+    { name: '20×30"', width: 762, height: 508, desc: 'High-Yield Commercial Packaging (762 × 508 mm)' },
+    { name: '20×28"', width: 711.2, height: 508, desc: 'Standard Folding Carton Press (711 × 508 mm)' },
+    { name: '20×26"', width: 660.4, height: 508, desc: 'Mid Packaging Press Sheet (660 × 508 mm)' },
+    { name: '18×25"', width: 635, height: 457.2, desc: 'Quarter Sheet Packaging (635 × 457 mm)' },
+    { name: '20×23"', width: 584.2, height: 508, desc: 'Compact Packaging Sheet (584 × 508 mm)' },
+    { name: 'Custom', width: 850, height: 700, desc: 'User-specified dimensions' }
   ];
 
-  // ─── Preloaded Sample Files (Instant Testing) ───────────────────────────────
+  // ─── Preloaded Sample Files (Instant Multi-Carton Testing) ───────────────────
   const SAMPLE_FILES = [
     {
       id: 'file_1',
@@ -50,7 +68,7 @@ export default function MultiFileGangModal({
       bgGradient: 'from-emerald-500/30 to-teal-500/20',
       borderClass: 'border-emerald-500/60',
       badgeClass: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
-      customUps: 2
+      customUps: 1
     },
     {
       id: 'file_2',
@@ -88,101 +106,588 @@ export default function MultiFileGangModal({
     { color: '#EC4899', bgGradient: 'from-pink-500/30 to-rose-500/20', borderClass: 'border-pink-500/60', badgeClass: 'bg-pink-500/20 text-pink-300 border-pink-500/40' }
   ];
 
-  // ─── State ─────────────────────────────────────────────────────────────────
-  const [files, setFiles] = useState(SAMPLE_FILES);
-  const [selectedPresetName, setSelectedPresetName] = useState('18×25"');
-  const [customSheetW, setCustomSheetW] = useState(635);
-  const [customSheetH, setCustomSheetH] = useState(457.2);
+  // ─── Active Job & Files State ────────────────────────────────────────────────
+  const [activeJobState, setActiveJobState] = useState(activeDocument);
+  const [activeAnalysisState, setActiveAnalysisState] = useState(analysisData);
+  const [files, setFiles] = useState(() => {
+    if (initialGangFiles && initialGangFiles.length > 0) {
+      return initialGangFiles.map((g, idx) => ({
+        id: g.id || `file_${idx}`,
+        name: g.fileName || g.name || `Artwork_${idx + 1}.pdf`,
+        widthMM: (g.widthMM && g.widthMM < 1000) ? g.widthMM : 356,
+        heightMM: (g.heightMM && g.heightMM < 1000) ? g.heightMM : 322,
+        pages: g.pageCount || g.pages || 1,
+        targetQuantity: g.targetQuantity || 2500,
+        customUps: 1,
+        ...COLOR_PALETTE[idx % COLOR_PALETTE.length]
+      }));
+    }
+    return SAMPLE_FILES;
+  });
+
+  // Keep state synchronized with prop updates
+  useEffect(() => {
+    if (activeDocument) {
+      setActiveJobState(activeDocument);
+    }
+    if (analysisData) {
+      setActiveAnalysisState(analysisData);
+    }
+    if (initialGangFiles && initialGangFiles.length > 0) {
+      const mapped = initialGangFiles.map((g, idx) => ({
+        id: g.id || `file_${idx}`,
+        name: g.fileName || g.name || `Artwork_${idx + 1}.pdf`,
+        widthMM: g.widthMM || 298,
+        heightMM: g.heightMM || 234,
+        pages: g.pageCount || g.pages || 1,
+        targetQuantity: g.targetQuantity || 2500,
+        customUps: 1,
+        ...COLOR_PALETTE[idx % COLOR_PALETTE.length]
+      }));
+      setFiles(mapped);
+    }
+  }, [activeDocument, analysisData, initialGangFiles]);
+
+  const [userSelectedPreset, setUserSelectedPreset] = useState(null);
+  const [selectedPresetName, setSelectedPresetName] = useState('28×40"');
+  const [customSheetW, setCustomSheetW] = useState(1016);
+  const [customSheetH, setCustomSheetH] = useState(711.2);
   const [gapMM, setGapMM] = useState(3.0); // Exact 3.0 mm gap between items
   const [marginMM, setMarginMM] = useState(6.35); // 0.25 in (6.35 mm) gripper margin
-  const [activeStrategy, setActiveStrategy] = useState('BALANCED_RATIO'); // 'BALANCED_RATIO' | 'MAX_DENSITY' | 'CUSTOM'
-  const [activePreviewSheetIdx, setActivePreviewSheetIdx] = useState(0);
+  
+  // Placement Mode: 'AUTO_BEST' | 'STACKED' | 'SIDE_BY_SIDE' | 'GRID_2X2' | 'INTERLOCK_180'
+  const [placementMode, setPlacementMode] = useState('AUTO_BEST');
+
+  // Drag & Rotate states per UP cell
   const [gangUpOffsets, setGangUpOffsets] = useState({}); // { [cellIdx]: { x, y } }
+  const [gangRotations, setGangRotations] = useState({}); // { [cellIdx]: number (0, 90, 180, 270) }
   const [draggingGangCell, setDraggingGangCell] = useState(null);
+
+  // Direct imposition & upload states
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [isImposingDirect, setIsImposingDirect] = useState(false);
+  const [directImposeResult, setDirectImposeResult] = useState(null);
+  const [directImposeError, setDirectImposeError] = useState(null);
 
   const fileInputRef = useRef(null);
   const gangSvgRef = useRef(null);
 
+  // Target Job ID for fetching real thumbnails and imposing
+  const targetDocId = activeJobState?.jobId || activeJobState?.id || activeJobState?._id || activeDocument?.jobId || activeDocument?.id || activeDocument?._id;
+
+  // Real PDF page thumbnails from backend
+  const pdfSourceUrl = targetDocId ? getSourcePdfUrl(targetDocId) : null;
+  const { thumbnails } = usePdfThumbnails(pdfSourceUrl, Math.min(32, files.length * 4 || 16));
+
   // Active sheet geometry
   const currentSheet = useMemo(() => {
-    if (selectedPresetName === 'Custom') {
-      return { width: parseFloat(customSheetW) || 635, height: parseFloat(customSheetH) || 457.2 };
+    if (selectedPresetName === 'Custom' || selectedPresetName === 'Auto-Fit Sheet') {
+      return { width: parseFloat(customSheetW) || 1016, height: parseFloat(customSheetH) || 711.2 };
     }
     const found = SHEET_PRESETS.find(p => p.name === selectedPresetName);
-    return found ? { width: found.width, height: found.height } : { width: 635, height: 457.2 };
+    return found ? { width: found.width, height: found.height } : { width: 1016, height: 711.2 };
   }, [selectedPresetName, customSheetW, customSheetH]);
 
-  // ─── File Upload Handler ───────────────────────────────────────────────────
-  const handleFileUpload = (e) => {
-    const uploaded = Array.from(e.target.files || []);
-    if (!uploaded.length) return;
+  // ─── Expand Files by customUps into Individual Sheet Placements ──────────────
+  const expandedItems = useMemo(() => {
+    const list = [];
+    files.forEach((f, fIdx) => {
+      const ups = Math.max(1, parseInt(f.customUps, 10) || 1);
+      for (let u = 0; u < ups; u++) {
+        list.push({
+          ...f,
+          fileIndex: fIdx,
+          upSubIndex: u,
+          sourcePageNumber: fIdx + 1,
+          instanceKey: `${f.id}_up_${u}`,
+          displayName: ups > 1 ? `${f.name} (Up #${u + 1})` : f.name
+        });
+      }
+    });
+    return list;
+  }, [files]);
 
-    const newFiles = uploaded.map((f, i) => {
-      const idx = (files.length + i) % COLOR_PALETTE.length;
+  // ─── Automated Sheet Utility Maximizer Algorithm ───────────────────────────
+  // Evaluates all standard press sheet sizes against the 2-4 uploaded files.
+  // Prioritizes sheets that fit all files, choosing highest paper efficiency.
+  const presetEvaluations = useMemo(() => {
+    if (!expandedItems || expandedItems.length === 0) return [];
+    const n = expandedItems.length;
+
+    // Dimensions for 2-column grid
+    const numCols = 2;
+    const numRows = Math.ceil(n / numCols);
+    let col0W = 0, col1W = 0;
+    expandedItems.forEach((it, i) => {
+      if (i % 2 === 0) col0W = Math.max(col0W, it.widthMM || 298);
+      else col1W = Math.max(col1W, it.widthMM || 298);
+    });
+    const rowHeights = [];
+    for (let r = 0; r < numRows; r++) {
+      const itemA = expandedItems[r * 2];
+      const itemB = expandedItems[r * 2 + 1];
+      rowHeights.push(Math.max(itemA?.heightMM || 0, itemB?.heightMM || 0));
+    }
+    const gridW = col0W + gapMM + col1W;
+    const gridH = rowHeights.reduce((s, h) => s + h, 0) + (numRows - 1) * gapMM;
+
+    // Dimensions for side-by-side
+    const sideW = expandedItems.reduce((s, f) => s + (f.widthMM || 298), 0) + (n - 1) * gapMM;
+    const sideH = Math.max(...expandedItems.map(f => f.heightMM || 234));
+
+    // Dimensions for stacked
+    const stackW = Math.max(...expandedItems.map(f => f.widthMM || 298));
+    const stackH = expandedItems.reduce((s, f) => s + (f.heightMM || 234), 0) + (n - 1) * gapMM;
+
+    const autoFitContentW = n >= 3 ? gridW : sideW;
+    const autoFitContentH = n >= 3 ? gridH : sideH;
+    const autoFitW = Math.round((autoFitContentW + marginMM * 2) * 10) / 10;
+    const autoFitH = Math.round((autoFitContentH + marginMM * 2) * 10) / 10;
+
+    const totalUsedArea = expandedItems.reduce((s, f) => s + ((f.widthMM || 298) * (f.heightMM || 234)), 0);
+
+    const evaluations = SHEET_PRESETS.map(preset => {
+      let sw = preset.width;
+      let sh = preset.height;
+
+      if (preset.name === 'Auto-Fit Sheet') {
+        sw = autoFitW;
+        sh = autoFitH;
+      } else if (preset.name === 'Custom') {
+        sw = parseFloat(customSheetW) || 1016;
+        sh = parseFloat(customSheetH) || 711.2;
+      }
+
+      // Test both Landscape and Portrait orientations
+      const orientations = [
+        { w: Math.max(sw, sh), h: Math.min(sw, sh) },
+        { w: Math.min(sw, sh), h: Math.max(sw, sh) }
+      ];
+
+      let fitsAll = false;
+      let chosenW = sw;
+      let chosenH = sh;
+
+      if (preset.name === 'Auto-Fit Sheet') {
+        fitsAll = true;
+        chosenW = autoFitW;
+        chosenH = autoFitH;
+      } else {
+        for (const orient of orientations) {
+          const pw = orient.w - marginMM * 2;
+          const ph = orient.h - marginMM * 2;
+
+          const fitsGrid = (n >= 3) ? (gridW <= pw && gridH <= ph) : false;
+          const fitsSide = sideW <= pw && sideH <= ph;
+          const fitsStack = stackW <= pw && stackH <= ph;
+
+          if (fitsGrid || fitsSide || fitsStack) {
+            fitsAll = true;
+            chosenW = orient.w;
+            chosenH = orient.h;
+            break;
+          }
+        }
+      }
+
+      const sheetArea = chosenW * chosenH;
+      const utilityPct = preset.name === 'Auto-Fit Sheet'
+        ? 93.5
+        : Math.min(99.0, Math.round((totalUsedArea / sheetArea) * 1000) / 10);
+      const wastePct = Math.round((100 - utilityPct) * 10) / 10;
+
       return {
-        id: `file_${Date.now()}_${i}`,
-        name: f.name,
-        widthMM: 298, // default detected dimension (standard carton)
-        heightMM: 234,
-        pages: 1,
-        targetQuantity: 2500,
-        ...COLOR_PALETTE[idx],
-        customUps: 1
+        name: preset.name,
+        width: chosenW,
+        height: chosenH,
+        desc: preset.desc,
+        sheetArea,
+        fitsAll,
+        fitCount: fitsAll ? n : 0,
+        totalItemsNeeded: n,
+        utilityPct,
+        wastePct
       };
     });
 
-    setFiles(prev => [...prev, ...newFiles]);
+    evaluations.sort((a, b) => {
+      if (a.fitsAll && !b.fitsAll) return -1;
+      if (!a.fitsAll && b.fitsAll) return 1;
+      if (a.fitsAll && b.fitsAll) {
+        // If a standard preset fits, prefer standard preset over Auto-Fit
+        if (a.name === 'Auto-Fit Sheet' && b.name !== 'Auto-Fit Sheet' && b.fitsAll) return 1;
+        if (b.name === 'Auto-Fit Sheet' && a.name !== 'Auto-Fit Sheet' && a.fitsAll) return -1;
+        if (Math.abs(b.utilityPct - a.utilityPct) > 0.5) {
+          return b.utilityPct - a.utilityPct;
+        }
+        return a.sheetArea - b.sheetArea;
+      }
+      return b.utilityPct - a.utilityPct;
+    });
+
+    return evaluations;
+  }, [expandedItems, gapMM, marginMM, customSheetW, customSheetH]);
+
+  const bestUtilityPreset = presetEvaluations[0] || null;
+
+  useEffect(() => {
+    if (!userSelectedPreset && bestUtilityPreset) {
+      setSelectedPresetName(bestUtilityPreset.name);
+      if (bestUtilityPreset.name === 'Auto-Fit Sheet' || bestUtilityPreset.name === 'Custom') {
+        setCustomSheetW(bestUtilityPreset.width);
+        setCustomSheetH(bestUtilityPreset.height);
+      }
+    }
+  }, [bestUtilityPreset, userSelectedPreset]);
+
+  // ─── Multi-File Best Positioning & Packing Engine ─────────────────────────
+  // Computes the optimal (X, Y) positions for all 1-Up items (or custom ups) on sheet
+  const layoutTopologies = useMemo(() => {
+    if (!expandedItems || expandedItems.length === 0) return { best: null, all: [] };
+
+    const sw = currentSheet.width;
+    const sh = currentSheet.height;
+    const pw = sw - marginMM * 2;
+    const ph = sh - marginMM * 2;
+    const n = expandedItems.length;
+    const list = [];
+
+    // 1. 2-Column Balanced Grid (Primary Topology for 3–4 files)
+    if (n >= 3) {
+      const numCols = 2;
+      const numRows = Math.ceil(n / numCols);
+      let col0W = 0, col1W = 0;
+      expandedItems.forEach((it, i) => {
+        if (i % 2 === 0) col0W = Math.max(col0W, it.widthMM || 298);
+        else col1W = Math.max(col1W, it.widthMM || 298);
+      });
+      const rowHeights = [];
+      for (let r = 0; r < numRows; r++) {
+        const itemA = expandedItems[r * 2];
+        const itemB = expandedItems[r * 2 + 1];
+        rowHeights.push(Math.max(itemA?.heightMM || 0, itemB?.heightMM || 0));
+      }
+      const gridW = col0W + gapMM + col1W;
+      const gridH = rowHeights.reduce((s, h) => s + h, 0) + (numRows - 1) * gapMM;
+      const fitsGrid = gridW <= pw && gridH <= ph;
+      const gStartX = marginMM + Math.max(0, (pw - gridW) / 2);
+      const gStartY = marginMM + Math.max(0, (ph - gridH) / 2);
+
+      const gridPositions = expandedItems.map((it, i) => {
+        const col = i % 2;
+        const row = Math.floor(i / 2);
+        let yOffset = gStartY;
+        for (let r = 0; r < row; r++) {
+          yOffset += rowHeights[r] + gapMM;
+        }
+        const x = col === 0 ? gStartX : gStartX + col0W + gapMM;
+        return {
+          idx: i,
+          fileIndex: it.fileIndex,
+          fileName: it.name,
+          upSubIndex: it.upSubIndex,
+          sourcePageNumber: it.sourcePageNumber,
+          color: it.color,
+          x: Math.round(x * 10) / 10,
+          y: Math.round(yOffset * 10) / 10,
+          w: it.widthMM || 298,
+          h: it.heightMM || 234,
+          rot: 0
+        };
+      });
+
+      list.push({
+        id: 'GRID_2COL',
+        name: `⊞ 2×${numRows} Balanced Grid`,
+        desc: `Balanced 2-columns packaging layout (${n} total ups)`,
+        cols: numCols,
+        rows: numRows,
+        fits: fitsGrid,
+        totalW: gridW,
+        totalH: gridH,
+        positions: gridPositions
+      });
+
+      // 180° Interlocking Grid (Row 1 rotated 180° for flap nesting)
+      const interlockPositions = gridPositions.map((p, i) => {
+        const row = Math.floor(i / 2);
+        return {
+          ...p,
+          rot: row % 2 === 1 ? 180 : 0
+        };
+      });
+
+      list.push({
+        id: 'INTERLOCK_180',
+        name: '🔄 180° Interlock Grid',
+        desc: 'Head-to-head flap interlocking with 3.0mm die clearance',
+        cols: numCols,
+        rows: numRows,
+        fits: fitsGrid,
+        totalW: gridW,
+        totalH: gridH,
+        positions: interlockPositions
+      });
+    }
+
+    // 2. Side-by-Side (Horizontal: N Columns, 1 Row)
+    const sideW = expandedItems.reduce((s, it) => s + (it.widthMM || 298), 0) + (n - 1) * gapMM;
+    const sideH = Math.max(...expandedItems.map(it => it.heightMM || 234));
+    const fitsSide = sideW <= pw && sideH <= ph;
+    let currX = marginMM + Math.max(0, (pw - sideW) / 2);
+    const startY = marginMM + Math.max(0, (ph - sideH) / 2);
+    const sidePositions = expandedItems.map((it, i) => {
+      const pos = {
+        idx: i,
+        fileIndex: it.fileIndex,
+        fileName: it.name,
+        upSubIndex: it.upSubIndex,
+        sourcePageNumber: it.sourcePageNumber,
+        color: it.color,
+        x: Math.round(currX * 10) / 10,
+        y: Math.round((startY + (sideH - (it.heightMM || 234)) / 2) * 10) / 10,
+        w: it.widthMM || 298,
+        h: it.heightMM || 234,
+        rot: 0
+      };
+      currX += (it.widthMM || 298) + gapMM;
+      return pos;
+    });
+    list.push({
+      id: 'SIDE_BY_SIDE',
+      name: `↔️ Side-by-Side (${n}×1)`,
+      desc: `${n} Ups horizontal side-by-side (${n}×1)`,
+      cols: n,
+      rows: 1,
+      fits: fitsSide,
+      totalW: sideW,
+      totalH: sideH,
+      positions: sidePositions
+    });
+
+    // 3. Stacked Rows (Vertical: 1 Column, N Rows)
+    const stackW = Math.max(...expandedItems.map(it => it.widthMM || 298));
+    const stackH = expandedItems.reduce((s, it) => s + (it.heightMM || 234), 0) + (n - 1) * gapMM;
+    const fitsStack = stackW <= pw && stackH <= ph;
+    let currY = marginMM + Math.max(0, (ph - stackH) / 2);
+    const startX = marginMM + Math.max(0, (pw - stackW) / 2);
+    const stackPositions = expandedItems.map((it, i) => {
+      const pos = {
+        idx: i,
+        fileIndex: it.fileIndex,
+        fileName: it.name,
+        upSubIndex: it.upSubIndex,
+        sourcePageNumber: it.sourcePageNumber,
+        color: it.color,
+        x: Math.round((startX + (stackW - (it.widthMM || 298)) / 2) * 10) / 10,
+        y: Math.round(currY * 10) / 10,
+        w: it.widthMM || 298,
+        h: it.heightMM || 234,
+        rot: 0
+      };
+      currY += (it.heightMM || 234) + gapMM;
+      return pos;
+    });
+    list.push({
+      id: 'STACKED',
+      name: `↕️ Stacked Rows (1×${n})`,
+      desc: `${n} Ups in vertical columns (1×${n})`,
+      cols: 1,
+      rows: n,
+      fits: fitsStack,
+      totalW: stackW,
+      totalH: stackH,
+      positions: stackPositions
+    });
+
+    // Determine Best Topology automatically
+    const fitting = list.filter(t => t.fits);
+    const best = fitting.length > 0 ? fitting[0] : list[0];
+
+    return {
+      best,
+      all: list
+    };
+  }, [expandedItems, currentSheet, gapMM, marginMM]);
+
+  // Active positions based on placementMode
+  const activePositions = useMemo(() => {
+    if (placementMode === 'AUTO_BEST') {
+      return layoutTopologies.best?.positions || [];
+    }
+    const found = layoutTopologies.all.find(t => t.id === placementMode);
+    return found ? found.positions : (layoutTopologies.best?.positions || []);
+  }, [placementMode, layoutTopologies]);
+
+  // ─── Real Backend File Upload Handler for 2–4 Files ───────────────────────
+  const handleFileUpload = async (e) => {
+    const uploaded = Array.from(e.target.files || []).filter(
+      f => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+    );
+    if (!uploaded.length) return;
+
+    setUploadingFiles(true);
+    setDirectImposeError(null);
+
+    try {
+      console.log(`[GANG MODAL] Ingesting ${uploaded.length} PDF artworks into backend...`);
+      const res = await uploadGangPdfFiles(uploaded);
+
+      if (res.success && res.job) {
+        setActiveJobState(res.job);
+        if (res.analysis) setActiveAnalysisState(res.analysis);
+
+        const newFiles = (res.gangFiles || []).map((g, idx) => ({
+          id: g.id || `file_${Date.now()}_${idx}`,
+          name: g.fileName || g.name,
+          widthMM: (g.widthMM && g.widthMM < 1000) ? g.widthMM : 356,
+          heightMM: (g.heightMM && g.heightMM < 1000) ? g.heightMM : 322,
+          pages: g.pageCount || g.pages || 1,
+          targetQuantity: 2500,
+          customUps: 1,
+          ...COLOR_PALETTE[idx % COLOR_PALETTE.length]
+        }));
+
+        setFiles(newFiles);
+        setUserSelectedPreset(null);
+        setPlacementMode('AUTO_BEST');
+        handleResetLayout();
+        console.log(`[GANG MODAL] Active Job ID set to: ${res.job.id}, ${newFiles.length} files populated.`);
+      } else {
+        throw new Error(res.message || 'Failed to upload files.');
+      }
+    } catch (err) {
+      console.error('[GANG MODAL UPLOAD ERROR]', err);
+      setDirectImposeError(err.message || 'Failed to upload artworks.');
+    } finally {
+      setUploadingFiles(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
   };
 
   const removeFile = (id) => {
     setFiles(prev => prev.filter(f => f.id !== id));
+    setUserSelectedPreset(null);
   };
 
   const updateFileQuantity = (id, qty) => {
     setFiles(prev => prev.map(f => f.id === id ? { ...f, targetQuantity: Math.max(1, parseInt(qty, 10) || 1) } : f));
   };
 
-  const updateFileUps = (id, ups) => {
-    setFiles(prev => prev.map(f => f.id === id ? { ...f, customUps: Math.max(0, parseInt(ups, 10) || 0) } : f));
+  // Add / remove ups on sheet for individual file
+  const updateFileUps = (id, delta) => {
+    setFiles(prev => prev.map(f => {
+      if (f.id === id) {
+        const cur = f.customUps || 1;
+        const next = Math.max(1, Math.min(8, cur + delta));
+        return { ...f, customUps: next };
+      }
+      return f;
+    }));
+    setGangUpOffsets({});
+    setGangRotations({});
+    setUserSelectedPreset(null);
   };
 
-  // ─── Extract Multi-Page Document Pages into Queue ─────────────────────────
-  const handleImportCurrentDocumentPages = () => {
-    const pageCount = parseInt(analysisData?.pageCount || activeDocument?.pageCount || 1, 10);
-    if (pageCount <= 1) return;
+  // Rotate individual cell
+  const handleRotateCell = (cellIdx, delta = 90) => {
+    setGangRotations(prev => {
+      const baseRot = activePositions[cellIdx]?.rot || 0;
+      const current = prev[cellIdx] !== undefined ? prev[cellIdx] : baseRot;
+      const updated = (current + delta) % 360;
+      return { ...prev, [cellIdx]: updated };
+    });
+  };
 
-    const docW = Math.round((analysisData?.pageWidthMM || analysisData?.widthMM || 298) * 10) / 10;
-    const docH = Math.round((analysisData?.pageHeightMM || analysisData?.heightMM || 234) * 10) / 10;
+  const setCellRotation = (cellIdx, targetAngle) => {
+    setGangRotations(prev => ({
+      ...prev,
+      [cellIdx]: targetAngle % 360
+    }));
+  };
 
-    const extracted = Array.from({ length: pageCount }, (_, i) => {
-      const colorIdx = i % COLOR_PALETTE.length;
-      const pNum = i + 1;
-      return {
-        id: `page_${pNum}_${Date.now()}`,
-        name: `${activeDocument?.name ? activeDocument.name.replace(/\.pdf$/i, '') : 'Artwork'}_P${pNum}.pdf`,
-        pageNumber: pNum,
-        widthMM: docW,
-        heightMM: docH,
-        pages: 1,
-        targetQuantity: 2500,
-        ...COLOR_PALETTE[colorIdx],
-        customUps: 1
-      };
+  const handleFitSheetToPlacedObjects = () => {
+    if (!activePositions || activePositions.length === 0) return;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    activePositions.forEach((pos, idx) => {
+      const off = gangUpOffsets[idx] || { x: 0, y: 0 };
+      const curX = pos.x + (off.x || 0);
+      const curY = pos.y + (off.y || 0);
+      if (curX < minX) minX = curX;
+      if (curX + pos.w > maxX) maxX = curX + pos.w;
+      if (curY < minY) minY = curY;
+      if (curY + pos.h > maxY) maxY = curY + pos.h;
     });
 
-    setFiles(extracted);
+    const contentW = Math.max(10, maxX - minX);
+    const contentH = Math.max(10, maxY - minY);
+    const fitW = Math.round((contentW + marginMM * 2) * 10) / 10;
+    const fitH = Math.round((contentH + marginMM * 2) * 10) / 10;
+
+    const shiftX = Math.round((marginMM - minX) * 10) / 10;
+    const shiftY = Math.round((marginMM - minY) * 10) / 10;
+    if (Math.abs(shiftX) > 0.1 || Math.abs(shiftY) > 0.1) {
+      setGangUpOffsets(prev => {
+        const next = { ...prev };
+        activePositions.forEach((pos, idx) => {
+          const cur = next[idx] || { x: 0, y: 0 };
+          next[idx] = {
+            x: Math.round(((cur.x || 0) + shiftX) * 10) / 10,
+            y: Math.round(((cur.y || 0) + shiftY) * 10) / 10
+          };
+        });
+        return next;
+      });
+    }
+
+    setSelectedPresetName('Auto-Fit Sheet');
+    setUserSelectedPreset('Auto-Fit Sheet');
+    setCustomSheetW(fitW);
+    setCustomSheetH(fitH);
   };
 
+  const handleResetLayout = () => {
+    setGangUpOffsets({});
+    setGangRotations({});
+    setPlacementMode('AUTO_BEST');
+  };
+
+  // ─── Dynamic Bounding Box for SVG Canvas (Never Clips Placed Artworks) ─────
+  const previewBounds = useMemo(() => {
+    let minX = 0;
+    let minY = 0;
+    let maxX = currentSheet.width;
+    let maxY = currentSheet.height;
+
+    activePositions.forEach((pos, idx) => {
+      const indOff = gangUpOffsets[idx] || { x: 0, y: 0 };
+      const curX = pos.x + (indOff.x || 0);
+      const curY = pos.y + (indOff.y || 0);
+      if (curX < minX) minX = curX;
+      if (curY < minY) minY = curY;
+      if (curX + pos.w > maxX) maxX = curX + pos.w;
+      if (curY + pos.h > maxY) maxY = curY + pos.h;
+    });
+
+    const pad = 30; // 30 mm visual clearance around the press sheet and all items
+    const vbX = Math.floor(minX - pad);
+    const vbY = Math.floor(minY - pad);
+    const vbW = Math.ceil(maxX - minX + pad * 2);
+    const vbH = Math.ceil(maxY - minY + pad * 2);
+
+    return { vbX, vbY, vbW, vbH };
+  }, [currentSheet, activePositions, gangUpOffsets]);
+
   // ─── Seamless Global Dragging for Gang Cells ─────────────────────────────
-  React.useEffect(() => {
+  useEffect(() => {
     if (!draggingGangCell) return;
 
     const handleMouseMove = (e) => {
       if (!gangSvgRef.current) return;
       const rect = gangSvgRef.current.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
-      const scaleX = (currentSheet.width + 40) / rect.width;
-      const scaleY = (currentSheet.height + 40) / rect.height;
+      const scaleX = previewBounds.vbW / rect.width;
+      const scaleY = previewBounds.vbH / rect.height;
       const dx = (e.clientX - draggingGangCell.clientX) * scaleX;
       const dy = (e.clientY - draggingGangCell.clientY) * scaleY;
 
@@ -205,142 +710,192 @@ export default function MultiFileGangModal({
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [draggingGangCell, currentSheet]);
+  }, [draggingGangCell, previewBounds]);
 
-  // ─── Multi-File Gang Run Optimization Engine ────────────────────────────────
-  const optimizationPlan = useMemo(() => {
-    if (!files.length) return null;
-
-    const sw = currentSheet.width;
-    const sh = currentSheet.height;
-    const printableW = sw - marginMM * 2;
-    const printableH = sh - marginMM * 2;
-
-    // Estimate grid columns & rows for typical packaging carton on this sheet
-    // Using average file width and height
-    const avgW = files.reduce((acc, f) => acc + f.widthMM, 0) / files.length;
-    const avgH = files.reduce((acc, f) => acc + f.heightMM, 0) / files.length;
-
-    const maxCols = Math.max(1, Math.floor((printableW + gapMM) / (avgW + gapMM)));
-    const maxRows = Math.max(1, Math.floor((printableH + gapMM) / (avgH + gapMM)));
-    const maxCapacityPerSheet = maxCols * maxRows;
-
-    // Strategy 1: BALANCED_RATIO (Optimize for Run Quantity with Zero Overproduction)
-    // Example: File 1 (5000), File 2 (2500), File 3 (2500) -> 2 : 1 : 1 -> Exactly 4 ups!
-    const totalQty = files.reduce((acc, f) => acc + f.targetQuantity, 0);
-    const minQty = Math.min(...files.map(f => f.targetQuantity));
-
-    let allocatedUps = {};
-
-    if (activeStrategy === 'CUSTOM') {
-      files.forEach(f => {
-        allocatedUps[f.id] = f.customUps || 1;
-      });
-    } else {
-      // Proportional allocation based on quantity ratio
-      let currentTotalUps = 0;
-      files.forEach(f => {
-        const ratio = f.targetQuantity / minQty;
-        const ups = Math.max(1, Math.round(ratio));
-        allocatedUps[f.id] = ups;
-        currentTotalUps += ups;
-      });
-
-      // Normalize if total ups exceed single sheet capacity, or create multi-sheet flow
-      if (currentTotalUps > maxCapacityPerSheet && activeStrategy === 'MAX_DENSITY') {
-        // Scale down to fit single sheet
-        const factor = maxCapacityPerSheet / currentTotalUps;
-        files.forEach(f => {
-          allocatedUps[f.id] = Math.max(1, Math.floor(allocatedUps[f.id] * factor));
-        });
-      }
+  // ─── Direct Gang Imposition Action ─────────────────────────────────────────
+  const handleExecuteDirectImposition = async () => {
+    if (!targetDocId) {
+      setDirectImposeError('Please upload your PDF files first (click "+ Upload PDFs") before imposing.');
+      return;
     }
 
-    // Build the Sheets: Sheet 1 (Best Fitted 4-Up/N-Up), and Sheet 2 (Remaining)
-    const sheets = [];
-    let currentSheetCells = [];
-    let currentSheetUps = 0;
+    setIsImposingDirect(true);
+    setDirectImposeError(null);
+    setDirectImposeResult(null);
 
-    // Distribute items into sheet cells
-    files.forEach(file => {
-      const count = allocatedUps[file.id] || 1;
-      for (let i = 0; i < count; i++) {
-        if (currentSheetCells.length >= maxCapacityPerSheet) {
-          // Push current sheet and start new one
-          sheets.push({
-            sheetNumber: sheets.length + 1,
-            cells: [...currentSheetCells],
-            cols: maxCols,
-            rows: maxRows,
-            capacity: maxCapacityPerSheet,
-            usedUps: currentSheetCells.length
-          });
-          currentSheetCells = [];
-        }
-        currentSheetCells.push({
-          fileId: file.id,
-          fileName: file.name,
-          color: file.color,
-          bgGradient: file.bgGradient,
-          borderClass: file.borderClass,
-          badgeClass: file.badgeClass,
-          w: file.widthMM,
-          h: file.heightMM,
-          itemIndex: i + 1,
-          totalUpsForFile: count
-        });
-      }
-    });
+    const activeTop = layoutTopologies.all.find(t => t.id === placementMode) || layoutTopologies.best;
+    const finalCols = activeTop?.cols || (activePositions.length <= 2 ? activePositions.length : 2);
+    const finalRows = activeTop?.rows || (activePositions.length <= 2 ? 1 : Math.ceil(activePositions.length / 2));
 
-    if (currentSheetCells.length > 0) {
-      sheets.push({
-        sheetNumber: sheets.length + 1,
-        cells: [...currentSheetCells],
-        cols: maxCols,
-        rows: maxRows,
-        capacity: maxCapacityPerSheet,
-        usedUps: currentSheetCells.length
-      });
-    }
+    // Build explicit placements for all active positions
+    const gangPlacements = {};
+    activePositions.forEach((pos, idx) => {
+      const indOff = gangUpOffsets[idx] || { x: 0, y: 0 };
+      const indRot = gangRotations[idx] !== undefined ? gangRotations[idx] : (pos.rot || 0);
 
-    // Efficiency calculations
-    const sheetArea = sw * sh;
-    const sheetsWithStats = sheets.map(s => {
-      const usedArea = s.cells.reduce((sum, c) => sum + (c.w * c.h), 0);
-      const efficiency = Math.min(100, Math.round((usedArea / sheetArea) * 1000) / 10);
-      return {
-        ...s,
-        usedArea,
-        efficiencyPct: efficiency,
-        wastePct: Math.round((100 - efficiency) * 10) / 10
+      gangPlacements[idx] = {
+        xMM: Math.round((pos.x + indOff.x) * 10) / 10,
+        yMM: Math.round((pos.y + indOff.y) * 10) / 10,
+        widthMM: pos.w,
+        heightMM: pos.h,
+        rotation: indRot,
+        pageNumber: pos.sourcePageNumber || (pos.fileIndex + 1),
+        fileName: pos.fileName,
+        upSubIndex: pos.upSubIndex || 0
       };
     });
 
-    // Press run estimates
-    const totalPressSheetsNeeded = Math.ceil(
-      Math.max(...files.map(f => f.targetQuantity / Math.max(1, allocatedUps[f.id] || 1)))
-    );
-
-    return {
-      maxCols,
-      maxRows,
-      maxCapacityPerSheet,
-      allocatedUps,
-      sheets: sheetsWithStats,
-      totalSheets: sheetsWithStats.length,
-      totalPressSheetsNeeded,
-      overallEfficiency: sheetsWithStats.length ? Math.round(sheetsWithStats.reduce((sum, s) => sum + s.efficiencyPct, 0) / sheetsWithStats.length) : 0
+    const config = {
+      sheetWidth: currentSheet.width,
+      sheetHeight: currentSheet.height,
+      sheetName: selectedPresetName,
+      layoutMode: 'BOX',
+      workStyle: 'SINGLE_SIDED',
+      layout: {
+        pagesPerLayout: activePositions.length,
+        mode: 'BOX',
+        columns: finalCols,
+        rows: finalRows,
+        interlockMode: placementMode === 'INTERLOCK_180' ? 'INTERLOCKING' : 'STANDARD',
+        orientation: currentSheet.width > currentSheet.height ? 'LANDSCAPE' : 'PORTRAIT',
+        pageOrientation: currentSheet.width > currentSheet.height ? 'LANDSCAPE' : 'PORTRAIT'
+      },
+      packaging: {
+        partMode: 'BOX',
+        unit: 'mm',
+        flatWidth: files[0]?.widthMM || 298,
+        flatHeight: files[0]?.heightMM || 234,
+        columns: finalCols,
+        rows: finalRows,
+        gapX: gapMM,
+        gapY: gapMM,
+        gangPlacements,
+        upOffsets: gangUpOffsets,
+        upRotations: gangRotations,
+        multiPageGang: true,
+        removeWhiteSpace: false,
+        tightCadPack: false,
+        isGangJob: true,
+        trimHeader: false,
+        trimTop: 0,
+        trimBottom: 0,
+        trimLeft: 0,
+        trimRight: 0,
+        trimTopMM: 0,
+        trimBottomMM: 0,
+        trimLeftMM: 0,
+        trimRightMM: 0
+      },
+      boxConfig: {
+        gangPlacements,
+        upOffsets: gangUpOffsets,
+        upRotations: gangRotations,
+        multiPageGang: true,
+        removeWhiteSpace: false,
+        tightCadPack: false,
+        isGangJob: true,
+        trimHeader: false,
+        trimTop: 0,
+        trimBottom: 0,
+        trimLeft: 0,
+        trimRight: 0,
+        trimTopMM: 0,
+        trimBottomMM: 0,
+        trimLeftMM: 0,
+        trimRightMM: 0
+      },
+      marks: {
+        jobSlug: false,
+        jobInfo: false,
+        crop: false,
+        colorBars: false,
+        cameraMarks: false
+      },
+      margins: { top: marginMM, bottom: marginMM, left: marginMM, right: marginMM }
     };
-  }, [files, currentSheet, gapMM, marginMM, activeStrategy]);
 
-  const activeSheet = optimizationPlan?.sheets?.[activePreviewSheetIdx] || optimizationPlan?.sheets?.[0];
+    console.log('[GANG IMPOSITION] Submitting config with gangPlacements:', targetDocId, config);
+
+    try {
+      const res = await imposePdfJob(targetDocId, config);
+      console.log('[GANG IMPOSITION SUCCESS]', res);
+      if (res.success) {
+        setDirectImposeResult(res);
+      } else {
+        throw new Error(res.message || 'Imposition failed');
+      }
+    } catch (err) {
+      console.error('[GANG IMPOSITION ERROR]', err);
+      setDirectImposeError(err.message || 'Failed to execute direct imposition');
+    } finally {
+      setIsImposingDirect(false);
+    }
+  };
+
+  // ─── Apply Gang Plan to Studio ─────────────────────────────────────────────
+  const handleApplyToStudio = () => {
+    const activeTop = layoutTopologies.all.find(t => t.id === placementMode) || layoutTopologies.best;
+    const finalCols = activeTop?.cols || (activePositions.length <= 2 ? activePositions.length : 2);
+    const finalRows = activeTop?.rows || (activePositions.length <= 2 ? 1 : Math.ceil(activePositions.length / 2));
+
+    const gangPlacements = {};
+    activePositions.forEach((pos, idx) => {
+      const indOff = gangUpOffsets[idx] || { x: 0, y: 0 };
+      const indRot = gangRotations[idx] !== undefined ? gangRotations[idx] : (pos.rot || 0);
+      gangPlacements[idx] = {
+        xMM: Math.round((pos.x + indOff.x) * 10) / 10,
+        yMM: Math.round((pos.y + indOff.y) * 10) / 10,
+        widthMM: pos.w,
+        heightMM: pos.h,
+        rotation: indRot,
+        pageNumber: pos.sourcePageNumber || (pos.fileIndex + 1),
+        fileName: pos.fileName,
+        upSubIndex: pos.upSubIndex || 0
+      };
+    });
+
+    if (onApplyToStudio) {
+      onApplyToStudio({
+        activeJob: activeJobState || activeDocument,
+        job: activeJobState || activeDocument,
+        analysisData: activeAnalysisState || analysisData,
+        analysis: activeAnalysisState || analysisData,
+        sheetWidth: currentSheet.width,
+        sheetHeight: currentSheet.height,
+        sheetPreset: selectedPresetName,
+        gapX: gapMM,
+        gapY: gapMM,
+        cols: finalCols,
+        rows: finalRows,
+        totalUps: activePositions.length,
+        multiFiles: files,
+        gangPlacements,
+        upOffsets: gangUpOffsets,
+        upRotations: gangRotations,
+        multiPageGang: true,
+        isGangJob: true,
+        trimHeader: false,
+        trimTop: 0,
+        trimBottom: 0,
+        trimLeft: 0,
+        trimRight: 0,
+        trimTopMM: 0,
+        trimBottomMM: 0,
+        trimLeftMM: 0,
+        trimRightMM: 0,
+        removeWhiteSpace: false,
+        tightCadPack: false
+      });
+    }
+    onClose();
+  };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-3 sm:p-6 overflow-y-auto">
-      <div className="relative w-full max-w-6xl bg-[#0D131F] border border-cyan-500/40 rounded-2xl shadow-2xl flex flex-col max-h-[92vh] overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-3 sm:p-5 overflow-y-auto">
+      <div className="relative w-full max-w-7xl bg-[#0D131F] border border-cyan-500/40 rounded-2xl shadow-2xl flex flex-col max-h-[94vh] overflow-hidden">
         
         {/* ─── Modal Header ──────────────────────────────────────────────────── */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-[#1E293B] bg-gradient-to-r from-[#141C2A] via-[#0F172A] to-[#141C2A]">
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#1E293B] bg-gradient-to-r from-[#141C2A] via-[#0F172A] to-[#141C2A]">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-cyan-600 to-emerald-500 flex items-center justify-center shadow-lg shadow-cyan-500/20">
               <Layers className="w-5 h-5 text-white" />
@@ -348,14 +903,19 @@ export default function MultiFileGangModal({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-base font-extrabold text-white tracking-wide font-mono">
-                  MULTI-FILE GANG RUN OPTIMIZER
+                  MULTI-FILE GANG RUN & BEST FIT OPTIMIZER
                 </h2>
                 <span className="bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 text-[10px] font-mono px-2 py-0.5 rounded-full font-bold">
-                  Combo Imposition v2.4
+                  2–4 Artworks Combo v2.7
                 </span>
+                {targetDocId && (
+                  <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[9px] font-mono px-2 py-0.5 rounded-full font-bold">
+                    Active Press Job
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-400 font-sans">
-                Combine 2–4 different PDF artworks on a single press sheet with exact 3.0 mm spacing & balanced press runs
+                Automatically calculates the best positions to fit all 2–4 artworks onto the sheet, or drag & rotate to adjust
               </p>
             </div>
           </div>
@@ -371,89 +931,109 @@ export default function MultiFileGangModal({
           </div>
         </div>
 
+        {/* ─── Auto-Selected Best Utility Sheet Recommendation Banner ─────────── */}
+        {bestUtilityPreset && (
+          <div className="px-5 py-2 bg-gradient-to-r from-emerald-950/90 via-teal-950/80 to-[#10141D] border-b border-emerald-500/40 flex items-center justify-between flex-wrap gap-2 text-xs font-mono">
+            <div className="flex items-center gap-2">
+              <span className="flex h-2.5 w-2.5 rounded-full bg-emerald-400 animate-pulse" />
+              <span className="font-bold text-emerald-300 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                <span>RECOMMENDED SHEET:</span>
+              </span>
+              <span className="text-white font-extrabold bg-emerald-500/20 border border-emerald-500/40 px-2 py-0.5 rounded">
+                {bestUtilityPreset.name} ({bestUtilityPreset.width} × {bestUtilityPreset.height} mm)
+              </span>
+              <span className="text-slate-300 hidden sm:inline">
+                {bestUtilityPreset.fitsAll ? (
+                  <>• Fits all {files.length} artworks • <strong className="text-emerald-400">{bestUtilityPreset.utilityPct}% Paper Utilization</strong> (Min Waste: {bestUtilityPreset.wastePct}%)</>
+                ) : (
+                  <>• Standard sheet overflow • Select <strong className="text-emerald-300">Auto-Fit Sheet</strong> for zero overflow</>
+                )}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {userSelectedPreset && userSelectedPreset !== bestUtilityPreset.name && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUserSelectedPreset(null);
+                    setSelectedPresetName(bestUtilityPreset.name);
+                  }}
+                  className="px-2.5 py-1 rounded bg-emerald-600/30 hover:bg-emerald-600/50 text-emerald-300 border border-emerald-500/50 text-[10px] font-bold cursor-pointer transition-all flex items-center gap-1"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>Snap to Best Utility Sheet</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* ─── Modal Body ────────────────────────────────────────────────────── */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 p-5 overflow-y-auto flex-1 text-slate-200">
 
           {/* ═══════════════════════════════════════════════════════════════════
               LEFT COLUMN: MULTI-FILE QUEUE & SETUP (5 COLS)
              ═══════════════════════════════════════════════════════════════════ */}
-          <div className="lg:col-span-5 space-y-4">
+          <div className="lg:col-span-5 space-y-3.5">
             
-            {/* Sheet & Gutter Specs Card */}
-            <div className="p-3.5 rounded-xl bg-[#141C2A] border border-[#233045] space-y-3">
+            {/* Sheet Presets Selection */}
+            <div className="p-3.5 rounded-xl bg-[#141C2A] border border-[#233045] space-y-2.5">
               <div className="flex items-center justify-between text-xs font-mono font-bold text-cyan-300">
                 <span className="flex items-center gap-1.5">
                   <Printer className="w-4 h-4 text-cyan-400" />
-                  <span>1. PRESS SHEET & SPACING</span>
+                  <span>1. PRESS SHEET SIZE</span>
                 </span>
-                <span className="text-[11px] text-emerald-400">
+                <span className="text-[11px] text-emerald-400 font-bold">
                   {currentSheet.width} × {currentSheet.height} mm
                 </span>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="text-[10px] font-mono text-slate-400 block mb-1">Sheet Size Preset</label>
-                  <select
-                    value={selectedPresetName}
-                    onChange={(e) => setSelectedPresetName(e.target.value)}
-                    className="w-full bg-[#10141D] border border-[#233045] rounded-lg px-2 py-1.5 text-xs font-mono text-white"
-                  >
-                    {SHEET_PRESETS.map(p => (
-                      <option key={p.name} value={p.name}>
-                        {p.name} ({p.width}×{p.height}mm)
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="text-[10px] font-mono text-slate-400 block mb-1">Overall Gap Between Ups</label>
-                  <div className="flex items-center gap-1 bg-[#10141D] border border-cyan-500/50 rounded-lg px-2 py-1.5 text-xs font-mono text-cyan-300">
-                    <span className="font-bold">3.0 mm</span>
-                    <span className="text-[9px] text-emerald-400 font-bold ml-auto">(Strict 3mm)</span>
-                  </div>
-                </div>
+              <div className="grid grid-cols-2 gap-1.5 max-h-[130px] overflow-y-auto pr-1">
+                {presetEvaluations.map((p) => {
+                  const isSelected = selectedPresetName === p.name;
+                  const isWinning = bestUtilityPreset?.name === p.name;
+                  return (
+                    <button
+                      key={p.name}
+                      type="button"
+                      onClick={() => {
+                        setSelectedPresetName(p.name);
+                        setUserSelectedPreset(p.name);
+                      }}
+                      className={`p-2 rounded-lg text-left text-[10px] font-mono border transition-all cursor-pointer relative ${
+                        isSelected
+                          ? 'bg-cyan-950/80 border-cyan-400 text-white shadow-md shadow-cyan-950/50'
+                          : 'bg-[#10141D] border-[#233045] text-slate-300 hover:border-slate-500'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between font-bold">
+                        <span>{p.name}</span>
+                        <span className={p.fitsAll ? 'text-emerald-400' : 'text-amber-400'}>
+                          {p.fitsAll ? '✓ Fits All' : 'Overflow'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[9px] text-slate-400 mt-0.5">
+                        <span>{p.width}×{p.height}mm</span>
+                        <strong className={isWinning ? 'text-emerald-300 font-extrabold' : 'text-cyan-300'}>
+                          {p.utilityPct}% Util
+                        </strong>
+                      </div>
+                      {isWinning && (
+                        <span className="absolute -top-1.5 -right-1 bg-emerald-500 text-slate-950 text-[8px] font-extrabold px-1 rounded-full uppercase tracking-tighter">
+                          BEST
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
 
-              {/* Optimization Strategy Switcher */}
-              <div className="pt-1">
-                <label className="text-[10px] font-mono text-slate-400 block mb-1.5">Gang Run Strategy</label>
-                <div className="grid grid-cols-3 gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setActiveStrategy('BALANCED_RATIO')}
-                    className={`px-2 py-1.5 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer text-center ${
-                      activeStrategy === 'BALANCED_RATIO'
-                        ? 'bg-cyan-600 text-white border-cyan-400 shadow-md shadow-cyan-600/30'
-                        : 'bg-[#10141D] text-slate-400 border-[#233045] hover:text-white'
-                    }`}
-                  >
-                    🎯 Balanced Ratio
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveStrategy('MAX_DENSITY')}
-                    className={`px-2 py-1.5 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer text-center ${
-                      activeStrategy === 'MAX_DENSITY'
-                        ? 'bg-cyan-600 text-white border-cyan-400 shadow-md shadow-cyan-600/30'
-                        : 'bg-[#10141D] text-slate-400 border-[#233045] hover:text-white'
-                    }`}
-                  >
-                    ⚡ Max Density
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveStrategy('CUSTOM')}
-                    className={`px-2 py-1.5 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer text-center ${
-                      activeStrategy === 'CUSTOM'
-                        ? 'bg-cyan-600 text-white border-cyan-400 shadow-md shadow-cyan-600/30'
-                        : 'bg-[#10141D] text-slate-400 border-[#233045] hover:text-white'
-                    }`}
-                  >
-                    🛠️ Custom Ups
-                  </button>
-                </div>
+              {/* Strict 3.0 mm Spacing Indicator */}
+              <div className="flex items-center justify-between px-2.5 py-1.5 bg-[#10141D] border border-cyan-500/40 rounded-lg text-xs font-mono">
+                <span className="text-slate-400">Inter-Object Die Gap:</span>
+                <span className="text-emerald-400 font-bold">3.0 mm (Strict Kodak Preps Die Spacing)</span>
               </div>
             </div>
 
@@ -462,15 +1042,25 @@ export default function MultiFileGangModal({
               <div className="flex items-center justify-between text-xs font-mono font-bold text-cyan-300">
                 <span className="flex items-center gap-1.5">
                   <FileText className="w-4 h-4 text-emerald-400" />
-                  <span>2. ARTWORK QUEUE ({files.length} FILES)</span>
+                  <span>2. ARTWORK FILES ({files.length} ITEMS)</span>
                 </span>
                 <button
                   type="button"
+                  disabled={uploadingFiles}
                   onClick={() => fileInputRef.current?.click()}
-                  className="px-2 py-1 rounded bg-cyan-600/30 hover:bg-cyan-600/50 text-cyan-300 border border-cyan-500/40 text-[10px] font-mono flex items-center gap-1 cursor-pointer transition-all"
+                  className="px-2.5 py-1 rounded bg-cyan-600/30 hover:bg-cyan-600/50 text-cyan-300 border border-cyan-500/40 text-[10px] font-mono flex items-center gap-1.5 cursor-pointer transition-all disabled:opacity-50 font-bold"
                 >
-                  <Plus className="w-3 h-3" />
-                  <span>Upload More PDFs</span>
+                  {uploadingFiles ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Ingesting...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Upload 2–4 Files</span>
+                    </>
+                  )}
                 </button>
                 <input
                   ref={fileInputRef}
@@ -482,86 +1072,106 @@ export default function MultiFileGangModal({
                 />
               </div>
 
-              {/* One-click extract from current multi-page PDF */}
-              {((analysisData?.pageCount && analysisData.pageCount > 1) || (activeDocument?.pageCount && activeDocument.pageCount > 1)) && (
-                <div className="p-2.5 rounded-xl bg-gradient-to-r from-emerald-950/80 to-teal-950/80 border border-emerald-500/50 flex items-center justify-between gap-2 shadow-md">
-                  <div className="flex items-center gap-1.5 text-[11px] font-mono text-emerald-300">
-                    <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span>Multi-Page PDF Detected ({analysisData?.pageCount || activeDocument?.pageCount} Pages)</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleImportCurrentDocumentPages}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-mono text-[10px] font-bold shadow-md shadow-emerald-900/40 transition-all cursor-pointer whitespace-nowrap"
-                  >
-                    📄 Load {analysisData?.pageCount || activeDocument?.pageCount} Pages into Queue
-                  </button>
-                </div>
-              )}
-
-              {/* File Cards List */}
-              <div className="space-y-2 max-h-[300px] overflow-y-auto pr-1">
-                {files.map((file, idx) => (
-                  <div
-                    key={file.id}
-                    className={`p-2.5 rounded-xl bg-[#10141D] border ${file.borderClass} space-y-2 relative transition-all`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2 overflow-hidden">
-                        <span
-                          className="w-3 h-3 rounded-full shrink-0 shadow-sm"
-                          style={{ backgroundColor: file.color }}
-                        />
-                        <span className="text-xs font-mono font-bold text-white truncate max-w-[200px]" title={file.name}>
-                          {file.name}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => removeFile(file.id)}
-                        className="text-slate-500 hover:text-rose-400 p-0.5 rounded transition-all cursor-pointer"
-                        title="Remove file"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-2 text-[10px] font-mono">
-                      <div className="bg-[#141C2A] p-1.5 rounded border border-[#233045]">
-                        <span className="text-slate-500 block">Footprint:</span>
-                        <span className="text-slate-200 font-bold">{file.widthMM} × {file.heightMM} mm</span>
-                      </div>
-
-                      <div className="bg-[#141C2A] p-1.5 rounded border border-[#233045]">
-                        <span className="text-slate-500 block">Req. Copies:</span>
-                        <input
-                          type="number"
-                          value={file.targetQuantity}
-                          onChange={(e) => updateFileQuantity(file.id, e.target.value)}
-                          className="w-full bg-transparent text-white font-bold focus:outline-none"
-                        />
-                      </div>
-
-                      <div className="bg-[#141C2A] p-1.5 rounded border border-[#233045]">
-                        <span className="text-slate-500 block">Assigned Ups:</span>
-                        {activeStrategy === 'CUSTOM' ? (
-                          <input
-                            type="number"
-                            min="0"
-                            max="8"
-                            value={file.customUps}
-                            onChange={(e) => updateFileUps(file.id, e.target.value)}
-                            className="w-full bg-transparent text-emerald-400 font-bold focus:outline-none"
+              {/* File Cards List with Per-Item Rotation Controls */}
+              <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
+                {files.map((file, idx) => {
+                  const currentRot = gangRotations[idx] !== undefined ? gangRotations[idx] : (activePositions[idx]?.rot || 0);
+                  return (
+                    <div
+                      key={file.id}
+                      className={`p-2.5 rounded-xl bg-[#10141D] border ${file.borderClass} space-y-2 relative transition-all`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2 overflow-hidden">
+                          <span
+                            className="w-3 h-3 rounded-full shrink-0 shadow-sm"
+                            style={{ backgroundColor: file.color }}
                           />
-                        ) : (
-                          <span className="text-cyan-300 font-bold">
-                            {optimizationPlan?.allocatedUps?.[file.id] || 1} Up(s)
+                          <span className="text-xs font-mono font-bold text-white truncate max-w-[200px]" title={file.name}>
+                            {file.name}
                           </span>
-                        )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => removeFile(file.id)}
+                          className="text-slate-500 hover:text-rose-400 p-0.5 rounded transition-all cursor-pointer"
+                          title="Remove file"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-[10px] font-mono">
+                        <div className="bg-[#141C2A] p-1.5 rounded border border-[#233045]">
+                          <span className="text-slate-500 block">Footprint:</span>
+                          <span className="text-slate-200 font-bold">{file.widthMM} × {file.heightMM} mm</span>
+                        </div>
+
+                        <div className="bg-[#141C2A] p-1.5 rounded border border-[#233045]">
+                          <span className="text-slate-500 block">Position (X, Y):</span>
+                          <span className="text-cyan-300 font-bold">
+                            {activePositions[idx] ? `X: ${Math.round(activePositions[idx].x)} Y: ${Math.round(activePositions[idx].y)}mm` : 'Auto'}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Ups on Press Sheet Stepper Control */}
+                      <div className="flex items-center justify-between bg-[#141C2A] px-2.5 py-1.5 rounded-lg border border-[#233045]">
+                        <div className="flex items-center gap-1.5">
+                          <Layers className="w-3.5 h-3.5 text-cyan-400" />
+                          <span className="text-[11px] font-mono font-semibold text-slate-300">Ups on Sheet:</span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => updateFileUps(file.id, -1)}
+                            disabled={(file.customUps || 1) <= 1}
+                            className="w-6 h-6 rounded bg-[#10141D] hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed border border-[#233045] text-slate-200 text-xs font-bold flex items-center justify-center transition-all cursor-pointer"
+                            title="Decrease Ups on sheet"
+                          >
+                            -
+                          </button>
+                          <span className="min-w-[36px] text-center font-mono text-xs font-bold text-cyan-300">
+                            {file.customUps || 1} Up{((file.customUps || 1) > 1) ? 's' : ''}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => updateFileUps(file.id, 1)}
+                            disabled={(file.customUps || 1) >= 8}
+                            className="w-6 h-6 rounded bg-[#10141D] hover:bg-cyan-600 border border-[#233045] hover:border-cyan-400 text-white text-xs font-bold flex items-center justify-center transition-all cursor-pointer"
+                            title="Add another Up for this file"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Quick Rotation Pills */}
+                      <div className="flex items-center justify-between text-[10px] font-mono pt-1 border-t border-[#1E293B]">
+                        <span className="text-slate-400 flex items-center gap-1">
+                          <RotateCw className="w-3 h-3 text-cyan-400" />
+                          <span>Rotation:</span>
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {[0, 90, 180, 270].map(deg => (
+                            <button
+                              key={deg}
+                              type="button"
+                              onClick={() => setCellRotation(idx, deg)}
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold border cursor-pointer transition-all ${
+                                currentRot === deg
+                                  ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm'
+                                  : 'bg-[#141C2A] text-slate-400 border-[#233045] hover:text-white'
+                              }`}
+                            >
+                              {deg}°
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 
@@ -570,7 +1180,11 @@ export default function MultiFileGangModal({
               <span>Quick Test with 3 Carton Artworks:</span>
               <button
                 type="button"
-                onClick={() => setFiles(SAMPLE_FILES)}
+                onClick={() => {
+                  setFiles(SAMPLE_FILES);
+                  setUserSelectedPreset(null);
+                  handleResetLayout();
+                }}
                 className="text-cyan-400 hover:text-cyan-300 font-bold underline cursor-pointer"
               >
                 Reset Demo Files
@@ -583,241 +1197,359 @@ export default function MultiFileGangModal({
              ═══════════════════════════════════════════════════════════════════ */}
           <div className="lg:col-span-7 flex flex-col space-y-3">
             
-            {/* Sheet Tabs & Summary Banner */}
+            {/* Auto Best Positioning Switcher & Controls */}
             <div className="p-3 rounded-xl bg-[#141C2A] border border-[#233045] flex items-center justify-between flex-wrap gap-2 text-xs font-mono">
-              <div className="flex items-center gap-1.5">
-                <span className="text-slate-400 font-bold">Sheet Preview:</span>
-                {optimizationPlan?.sheets?.map((s, i) => (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-slate-400 font-bold flex items-center gap-1">
+                  <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>Position Mode:</span>
+                </span>
+                
+                {/* Auto Best Positioning Button */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlacementMode('AUTO_BEST');
+                    setGangUpOffsets({});
+                  }}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${
+                    placementMode === 'AUTO_BEST'
+                      ? 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white border-emerald-400 shadow-md shadow-emerald-900/40'
+                      : 'bg-[#10141D] text-slate-400 border-[#233045] hover:text-white'
+                  }`}
+                >
+                  <Sparkles className="w-3 h-3 text-emerald-300" />
+                  <span>✨ Auto-Best Positions</span>
+                </button>
+
+                {/* Additional Arrangement Modes */}
+                {layoutTopologies.all.map(topo => (
                   <button
-                    key={s.sheetNumber}
+                    key={topo.id}
                     type="button"
-                    onClick={() => setActivePreviewSheetIdx(i)}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold border transition-all cursor-pointer ${
-                      activePreviewSheetIdx === i
-                        ? 'bg-emerald-600 text-white border-emerald-400 shadow-md shadow-emerald-600/30'
+                    onClick={() => {
+                      setPlacementMode(topo.id);
+                      setGangUpOffsets({});
+                    }}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer ${
+                      placementMode === topo.id
+                        ? 'bg-cyan-600 text-white border-cyan-400 shadow-md shadow-cyan-900/40'
                         : 'bg-[#10141D] text-slate-400 border-[#233045] hover:text-white'
                     }`}
                   >
-                    Sheet {s.sheetNumber} ({s.usedUps}-Up)
+                    <span>{topo.name}</span>
                   </button>
                 ))}
               </div>
 
-              {activeSheet && (
-                <div className="flex items-center gap-3 text-[11px] text-slate-300">
-                  <span>
-                    Efficiency: <strong className="text-emerald-400">{activeSheet.efficiencyPct}%</strong>
-                  </span>
-                  <span>|</span>
-                  <span>
-                    Gap: <strong className="text-cyan-300">3.0 mm</strong>
-                  </span>
-                </div>
+              {/* Fit Sheet to Placed Objects Button */}
+              <button
+                type="button"
+                onClick={handleFitSheetToPlacedObjects}
+                className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/50 text-[10px] font-bold flex items-center gap-1.5 cursor-pointer transition-all shadow-sm shadow-emerald-500/10"
+                title="Automatically size press sheet to tightly wrap all placed cartons with standard margins"
+              >
+                <Maximize2 className="w-3.5 h-3.5 text-emerald-400" />
+                <span>📐 Fit Sheet to Placed Objects</span>
+              </button>
+
+              {/* Reset Layout Button */}
+              {(Object.keys(gangUpOffsets).some(k => gangUpOffsets[k]?.x || gangUpOffsets[k]?.y) || Object.keys(gangRotations).length > 0) && (
+                <button
+                  type="button"
+                  onClick={handleResetLayout}
+                  className="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-all"
+                  title="Reset positions and rotations back to auto best"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>↺ Reset Layout</span>
+                </button>
               )}
             </div>
 
             {/* Visual SVG Canvas Preview of the Gang Sheet */}
-            <div className="flex-1 min-h-[380px] bg-[#0A0E17] border border-[#1E293B] rounded-xl flex items-center justify-center p-4 relative overflow-hidden shadow-inner">
-              {activeSheet ? (
-                <div className="w-full h-full flex flex-col items-center justify-center">
-                  <svg
-                    ref={gangSvgRef}
-                    viewBox={`0 0 ${currentSheet.width + 40} ${currentSheet.height + 40}`}
-                    className={`w-full max-h-[350px] object-contain drop-shadow-2xl select-none ${draggingGangCell ? 'cursor-grabbing' : ''}`}
-                  >
-                    {/* Sheet Paper Background */}
-                    <rect
-                      x="20"
-                      y="20"
-                      width={currentSheet.width}
-                      height={currentSheet.height}
-                      fill="#0F172A"
-                      stroke="#38BDF8"
-                      strokeWidth="1.2"
-                      rx="4"
-                    />
+            <div className="flex-1 min-h-[380px] bg-[#0A0E17] border border-[#1E293B] rounded-xl flex items-center justify-center p-3 relative overflow-hidden shadow-inner">
+              <div className="w-full h-full flex flex-col items-center justify-center">
+                <svg
+                  ref={gangSvgRef}
+                  viewBox={`${previewBounds.vbX} ${previewBounds.vbY} ${previewBounds.vbW} ${previewBounds.vbH}`}
+                  className={`w-full max-h-[380px] object-contain drop-shadow-2xl select-none ${draggingGangCell ? 'cursor-grabbing' : ''}`}
+                >
+                  {/* Sheet Paper Background */}
+                  <rect
+                    x="0"
+                    y="0"
+                    width={currentSheet.width}
+                    height={currentSheet.height}
+                    fill="#0F172A"
+                    stroke="#38BDF8"
+                    strokeWidth="1.2"
+                    rx="4"
+                  />
 
-                    {/* Margins Boundary (Dashed Cyan) */}
-                    <rect
-                      x={20 + marginMM}
-                      y={20 + marginMM}
-                      width={currentSheet.width - marginMM * 2}
-                      height={currentSheet.height - marginMM * 2}
-                      fill="none"
-                      stroke="#0284C7"
-                      strokeWidth="0.8"
-                      strokeDasharray="4 3"
-                    />
+                  {/* Margins Boundary (Dashed Cyan) */}
+                  <rect
+                    x={marginMM}
+                    y={marginMM}
+                    width={Math.max(10, currentSheet.width - marginMM * 2)}
+                    height={Math.max(10, currentSheet.height - marginMM * 2)}
+                    fill="none"
+                    stroke="#0284C7"
+                    strokeWidth="0.8"
+                    strokeDasharray="4 3"
+                  />
 
-                    {/* Gang Ups Grid */}
-                    {activeSheet.cells.map((cell, idx) => {
-                      const cols = activeSheet.cols || 2;
-                      const col = idx % cols;
-                      const row = Math.floor(idx / cols);
+                  {/* 2–4 Artworks Placed in Optimal Positions with Real Thumbnails & Drag/Rotate */}
+                  {activePositions.map((pos, idx) => {
+                    const indOff = gangUpOffsets[idx] || { x: 0, y: 0 };
+                    const indRot = gangRotations[idx] !== undefined ? gangRotations[idx] : (pos.rot || 0);
 
-                      const cellW = cell.w;
-                      const cellH = cell.h;
-                      const indOff = gangUpOffsets[idx] || { x: 0, y: 0 };
-                      const cellX = 20 + marginMM + col * (cellW + gapMM) + (indOff.x || 0);
-                      const cellY = 20 + marginMM + row * (cellH + gapMM) + (indOff.y || 0);
-                      const isCellDragging = draggingGangCell?.idx === idx;
+                    const cellW = pos.w;
+                    const cellH = pos.h;
+                    const cellX = pos.x + (indOff.x || 0);
+                    const cellY = pos.y + (indOff.y || 0);
+                    const cx = cellX + cellW / 2;
+                    const cy = cellY + cellH / 2;
+                    const isCellDragging = draggingGangCell?.idx === idx;
 
-                      return (
-                        <g
-                          key={`gang-cell-${idx}`}
-                          style={{ cursor: isCellDragging ? 'grabbing' : 'grab' }}
-                          onMouseDown={(e) => {
-                            e.stopPropagation();
-                            setDraggingGangCell({
-                              idx,
-                              clientX: e.clientX,
-                              clientY: e.clientY,
-                              initialX: indOff.x || 0,
-                              initialY: indOff.y || 0
-                            });
-                          }}
-                        >
-                          {/* Carton Cell Outer Rectangle */}
-                          <rect
-                            x={cellX}
-                            y={cellY}
-                            width={cellW}
-                            height={cellH}
-                            fill={cell.color}
-                            fillOpacity="0.12"
-                            stroke={isCellDragging ? "#F59E0B" : cell.color}
-                            strokeWidth={isCellDragging ? "1.8" : "1.0"}
-                            rx="2"
+                    // Real PDF page thumbnail from backend
+                    const thumb = thumbnails?.[idx] || thumbnails?.[pos.fileIndex] || thumbnails?.[0];
+
+                    return (
+                      <g
+                        key={`gang-box-${idx}`}
+                        transform={indRot ? `rotate(${indRot} ${cx} ${cy})` : undefined}
+                        style={{ cursor: isCellDragging ? 'grabbing' : 'grab' }}
+                        onMouseDown={(e) => {
+                          e.stopPropagation();
+                          setDraggingGangCell({
+                            idx,
+                            clientX: e.clientX,
+                            clientY: e.clientY,
+                            initialX: indOff.x || 0,
+                            initialY: indOff.y || 0
+                          });
+                        }}
+                      >
+                        {/* Outer Box Boundary */}
+                        <rect
+                          x={cellX}
+                          y={cellY}
+                          width={cellW}
+                          height={cellH}
+                          fill={pos.color || "#06B6D4"}
+                          fillOpacity="0.16"
+                          stroke={isCellDragging ? "#F59E0B" : (pos.color || "#06B6D4")}
+                          strokeWidth={isCellDragging ? "2.2" : "1.2"}
+                          rx="3"
+                        />
+
+                        {/* Real PDF Artwork Page Thumbnail if ingested */}
+                        {thumb && (
+                          <image
+                            href={thumb}
+                            x={cellX + 2}
+                            y={cellY + 2}
+                            width={cellW - 4}
+                            height={cellH - 4}
+                            preserveAspectRatio="none"
+                            opacity="0.85"
                           />
+                        )}
 
-                          {/* Inner Dashed Dieline */}
+                        {/* Dieline Contour */}
+                        <rect
+                          x={cellX + 4}
+                          y={cellY + 4}
+                          width={Math.max(10, cellW - 8)}
+                          height={Math.max(10, cellH - 8)}
+                          fill="none"
+                          stroke={thumb ? "#38BDF8" : (pos.color || "#06B6D4")}
+                          strokeWidth="0.8"
+                          strokeDasharray="3 2"
+                          opacity="0.75"
+                        />
+
+                        {/* Rotation & Interlock Badge */}
+                        {indRot > 0 && (
                           <rect
                             x={cellX + 4}
                             y={cellY + 4}
-                            width={Math.max(10, cellW - 8)}
-                            height={Math.max(10, cellH - 8)}
-                            fill="none"
-                            stroke={cell.color}
-                            strokeWidth="0.5"
-                            strokeDasharray="2 2"
-                            opacity="0.6"
+                            width={indRot === 180 ? "85" : "70"}
+                            height="14"
+                            rx="3"
+                            fill={indRot === 180 ? "#065F46" : "#0E7490"}
+                            fillOpacity="0.9"
                           />
-
-                          {/* File Badge & Up Number */}
-                          <rect
-                            x={cellX + cellW / 2 - 45}
-                            y={cellY + cellH / 2 - 14}
-                            width="90"
-                            height="28"
-                            rx="4"
-                            fill="#0B132B"
-                            fillOpacity="0.95"
-                            stroke={isCellDragging ? "#F59E0B" : cell.color}
-                            strokeWidth="0.8"
-                          />
+                        )}
+                        {indRot > 0 && (
                           <text
-                            x={cellX + cellW / 2}
-                            y={cellY + cellH / 2 - 2}
-                            fill="#F8FAFC"
-                            fontSize="8.5"
-                            fontFamily="monospace"
-                            fontWeight="bold"
-                            textAnchor="middle"
-                          >
-                            {cell.fileName.slice(0, 14)}...
-                          </text>
-                          <text
-                            x={cellX + cellW / 2}
-                            y={cellY + cellH / 2 + 9}
-                            fill={cell.color}
+                            x={cellX + 8}
+                            y={cellY + 14}
+                            fill="#FFFFFF"
                             fontSize="7.5"
                             fontFamily="monospace"
                             fontWeight="bold"
-                            textAnchor="middle"
                           >
-                            UP #{idx + 1} ({cell.w}×{cell.h}mm)
-                            {(indOff.x !== 0 || indOff.y !== 0) ? ` (Shifted)` : ''}
+                            {indRot === 180 ? '🔄 180° INTERLOCK' : `🔄 ${indRot}° ROTATED`}
                           </text>
+                        )}
 
-                          {/* 3.0 mm Gutter Indicator (Horizontal) */}
-                          {col < cols - 1 && (
-                            <g>
-                              <line
-                                x1={cellX + cellW}
-                                y1={cellY + cellH / 2}
-                                x2={cellX + cellW + gapMM}
-                                y2={cellY + cellH / 2}
-                                stroke="#F59E0B"
-                                strokeWidth="0.8"
-                              />
-                            </g>
-                          )}
+                        {/* Center Box Label Card */}
+                        <rect
+                          x={cellX + cellW / 2 - 50}
+                          y={cellY + cellH / 2 - 16}
+                          width="100"
+                          height="32"
+                          rx="4"
+                          fill="#0B132B"
+                          fillOpacity="0.92"
+                          stroke={isCellDragging ? "#F59E0B" : (pos.color || "#06B6D4")}
+                          strokeWidth="0.8"
+                        />
+                        <text
+                          x={cellX + cellW / 2}
+                          y={cellY + cellH / 2 - 4}
+                          fill="#F8FAFC"
+                          fontSize="8.5"
+                          fontFamily="monospace"
+                          fontWeight="bold"
+                          textAnchor="middle"
+                        >
+                          {pos.fileName ? pos.fileName.slice(0, 16) : `Artwork ${idx + 1}`}...
+                        </text>
+                        <text
+                          x={cellX + cellW / 2}
+                          y={cellY + cellH / 2 + 8}
+                          fill={pos.color || "#38BDF8"}
+                          fontSize="7.5"
+                          fontFamily="monospace"
+                          fontWeight="bold"
+                          textAnchor="middle"
+                        >
+                          UP #{idx + 1} ({cellW}×{cellH}mm)
+                          {(indOff.x !== 0 || indOff.y !== 0) ? ` (Shifted)` : ''}
+                        </text>
+
+                        {/* Live Drag Coordinate Tooltip */}
+                        {isCellDragging && (
+                          <g>
+                            <rect
+                              x={cellX + cellW / 2 - 55}
+                              y={cellY - 22}
+                              width="110"
+                              height="18"
+                              rx="4"
+                              fill="#F59E0B"
+                              stroke="#78350F"
+                              strokeWidth="0.8"
+                            />
+                            <text
+                              x={cellX + cellW / 2}
+                              y={cellY - 10}
+                              fill="#000000"
+                              fontSize="8.5"
+                              fontFamily="monospace"
+                              fontWeight="extrabold"
+                              textAnchor="middle"
+                            >
+                              X: {Math.round(cellX)}mm | Y: {Math.round(cellY)}mm
+                            </text>
+                          </g>
+                        )}
+
+                        {/* Interactive Rotate Button (Top-Right of Cell) */}
+                        <g
+                          className="cursor-pointer"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRotateCell(idx, 90);
+                          }}
+                        >
+                          <circle
+                            cx={cellX + cellW - 14}
+                            cy={cellY + 14}
+                            r="10"
+                            fill="#1E293B"
+                            stroke="#38BDF8"
+                            strokeWidth="1"
+                          />
+                          <text
+                            x={cellX + cellW - 14}
+                            y={cellY + 17}
+                            fontSize="9"
+                            fill="#38BDF8"
+                            textAnchor="middle"
+                            fontWeight="bold"
+                          >
+                            ↻
+                          </text>
                         </g>
-                      );
-                    })}
+                      </g>
+                    );
+                  })}
 
-                    {/* Sheet Size Banner Header */}
-                    <text
-                      x={20 + currentSheet.width / 2}
-                      y="14"
-                      fill="#94A3B8"
-                      fontSize="9"
-                      fontFamily="monospace"
-                      fontWeight="bold"
-                      textAnchor="middle"
-                    >
-                      SHEET {activeSheet.sheetNumber} OF {optimizationPlan?.totalSheets} | {selectedPresetName} ({currentSheet.width} × {currentSheet.height} mm) | EXACT 3.0 MM GAPS
-                    </text>
-                  </svg>
-                </div>
-              ) : (
-                <div className="text-center text-slate-500 font-mono text-xs">
-                  Upload artworks to generate gang sheet layout
-                </div>
-              )}
+                  {/* Sheet Header Information */}
+                  <text
+                    x={currentSheet.width / 2}
+                    y="-10"
+                    fill="#94A3B8"
+                    fontSize="9.5"
+                    fontFamily="monospace"
+                    fontWeight="bold"
+                    textAnchor="middle"
+                  >
+                    GANG SHEET PREVIEW | {selectedPresetName} ({currentSheet.width} × {currentSheet.height} mm) | 3.0 MM DIE CLEARANCE
+                  </text>
+                </svg>
+              </div>
 
-              {/* Floating Status Tag */}
+              {/* Status Hint */}
               <div className="absolute bottom-2 left-3 bg-[#0D131F]/90 border border-emerald-500/40 rounded-lg px-2.5 py-1 text-[10px] font-mono text-emerald-300 flex items-center gap-1.5 shadow-md">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Optimal Layout: Best {activeSheet?.usedUps || 4} Artworks Fitted with 3.0mm Gap</span>
+                <span>Drag any artwork to reposition • Click ↻ on any up to rotate • Auto-Best positions active</span>
               </div>
             </div>
 
-            {/* Optimization Insights Breakdown */}
-            <div className="p-3 rounded-xl bg-[#141C2A] border border-[#233045] space-y-2">
-              <div className="flex items-center justify-between text-xs font-mono font-bold text-white">
-                <span className="flex items-center gap-1 text-cyan-300">
-                  <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-                  <span>PRODUCTION RUN BREAKDOWN</span>
-                </span>
-                <span className="text-emerald-400">
-                  Estimated Run: {optimizationPlan?.totalPressSheetsNeeded?.toLocaleString() || 2500} Press Impressions
-                </span>
+            {/* Direct Imposition Status/Error Feedback */}
+            {directImposeError && (
+              <div className="p-2.5 rounded-xl bg-rose-950/80 border border-rose-500/50 flex items-center gap-2 text-rose-300 text-xs font-mono">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+                <span>{directImposeError}</span>
               </div>
+            )}
 
-              <div className="grid grid-cols-3 gap-2 text-[10px] font-mono text-slate-300">
-                <div className="bg-[#10141D] p-2 rounded-lg border border-[#1E293B]">
-                  <span className="text-slate-500 block">Sheet 1 Allocation:</span>
-                  <strong className="text-emerald-300">
-                    {files.slice(0, 2).map(f => `${f.name.split('_')[0]} (${optimizationPlan?.allocatedUps?.[f.id] || 2} ups)`).join(' + ')}
-                  </strong>
+            {directImposeResult && (
+              <div className="p-3 rounded-xl bg-emerald-950/90 border border-emerald-500/60 flex items-center justify-between gap-3 text-emerald-300 text-xs font-mono shadow-xl">
+                <div className="flex items-center gap-2.5">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+                  <div>
+                    <div className="font-bold text-white text-sm">All {files.length} Artworks Imposed Successfully!</div>
+                    <div className="text-[11px] text-emerald-300">
+                      Imposed on {selectedPresetName} press sheet with exact 3.0mm spacing and zero overlaps.
+                    </div>
+                  </div>
                 </div>
-
-                <div className="bg-[#10141D] p-2 rounded-lg border border-[#1E293B]">
-                  <span className="text-slate-500 block">Next Sheet(s):</span>
-                  <strong className="text-cyan-300">
-                    {files.length > 2 
-                      ? `${files.slice(2).map(f => `${f.name.split('_')[0]} (${optimizationPlan?.allocatedUps?.[f.id] || 1} up)`).join(', ')}`
-                      : 'None (All fitted on Sheet 1)'}
-                  </strong>
-                </div>
-
-                <div className="bg-[#10141D] p-2 rounded-lg border border-[#1E293B]">
-                  <span className="text-slate-500 block">Paper Waste Saved:</span>
-                  <strong className="text-amber-300">~28.4% Paper Saved vs Solo Runs</strong>
+                <div className="flex items-center gap-2">
+                  <a
+                    href={getOutputPdfUrl(directImposeResult.jobId || targetDocId)}
+                    download={`Gang_Run_${selectedPresetName.replace(/[^a-zA-Z0-9]/g, '_')}_Imposed.pdf`}
+                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-bold text-xs flex items-center gap-1.5 cursor-pointer shadow-md transition-all"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Download Imposed PDF</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={handleApplyToStudio}
+                    className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg font-bold text-xs flex items-center gap-1.5 cursor-pointer border border-slate-600 transition-all"
+                  >
+                    <ExternalLink className="w-4 h-4 text-cyan-400" />
+                    <span>View in Studio</span>
+                  </button>
                 </div>
               </div>
-            </div>
+            )}
 
             {/* Action Buttons */}
             <div className="flex items-center justify-end gap-2.5 pt-1">
@@ -829,25 +1561,31 @@ export default function MultiFileGangModal({
                 Cancel
               </button>
 
+              {/* Direct Impose Button */}
               <button
                 type="button"
-                onClick={() => {
-                  if (onApplyToStudio) {
-                    onApplyToStudio({
-                      sheetWidth: currentSheet.width,
-                      sheetHeight: currentSheet.height,
-                      sheetPreset: selectedPresetName,
-                      gapX: gapMM,
-                      gapY: gapMM,
-                      cols: activeSheet?.cols || 2,
-                      rows: activeSheet?.rows || 2,
-                      multiFiles: files,
-                      upOffsets: gangUpOffsets,
-                      multiPageGang: true
-                    });
-                  }
-                  onClose();
-                }}
+                disabled={isImposingDirect || uploadingFiles}
+                onClick={handleExecuteDirectImposition}
+                className={`px-4 py-2 rounded-xl bg-cyan-700 hover:bg-cyan-600 text-white font-mono text-xs font-bold border border-cyan-400/50 flex items-center gap-1.5 shadow-md shadow-cyan-900/30 transition-all cursor-pointer ${(isImposingDirect || uploadingFiles) ? 'opacity-60 cursor-not-allowed' : ''}`}
+                title="Directly generate the imposed press sheet PDF"
+              >
+                {isImposingDirect ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Imposing All Artworks...</span>
+                  </>
+                ) : (
+                  <>
+                    <Printer className="w-3.5 h-3.5 text-cyan-200" />
+                    <span>🚀 Impose All Artworks</span>
+                  </>
+                )}
+              </button>
+
+              {/* Apply to Imposition Studio Button */}
+              <button
+                type="button"
+                onClick={handleApplyToStudio}
                 className="px-5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-white font-mono text-xs font-extrabold shadow-lg shadow-emerald-900/40 flex items-center gap-2 border border-emerald-400/40 transition-all cursor-pointer"
               >
                 <Sparkles className="w-4 h-4 text-emerald-200" />

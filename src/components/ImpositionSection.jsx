@@ -62,6 +62,7 @@ const SHEET_PRESETS = [
   { name: 'A3', label: 'A3 (297 × 420 mm) • Digital Medium', width: 297, height: 420, tech: 'DIGITAL' },
   { name: 'A4', label: 'A4 (210 × 297 mm) • Digital Short-Run', width: 210, height: 297, tech: 'DIGITAL' },
   { name: 'B2', label: 'B2 (500 × 707 mm) • Half-Size Offset', width: 500, height: 707, tech: 'OFFSET' },
+  { name: '20×23"', label: '20 × 23 in (508 × 584 mm) • Compact Packaging Press', width: 508, height: 584.2, tech: 'OFFSET' },
   { name: '20×26"', label: '20 × 26 in (508 × 660 mm) • Offset Short', width: 508, height: 660, tech: 'OFFSET' },
   { name: '20×28"', label: '20 × 28 in (508 × 711 mm) • Packaging Press', width: 508, height: 711.2, tech: 'OFFSET' },
   { name: '20×30"', label: '20 × 30 in (508 × 762 mm) • Packaging Press', width: 508, height: 762, tech: 'OFFSET' },
@@ -348,9 +349,11 @@ export default function ImpositionSection({
   const [layoutShiftY, setLayoutShiftY] = useState(0); // Interactive drag/nudge shift Y (mm)
   const [nudgeStep, setNudgeStep] = useState(1.0); // Nudge step in mm (0.5, 1.0, 5.0)
   const [upOffsets, setUpOffsets] = useState({}); // { [upIdx]: { x: number, y: number } }
+  const [upRotations, setUpRotations] = useState({}); // { [upIdx]: number (0, 90, 180, 270) }
   const [selectedUpIndex, setSelectedUpIndex] = useState(0); // 0 (UP #1) by default or null
   const [multiPageGang, setMultiPageGang] = useState(true); // Default true when multi-page PDF is loaded
   const [pageAllocation, setPageAllocation] = useState({}); // { [upIdx]: number }
+  const [activeLayoutBounds, setActiveLayoutBounds] = useState(null); // Live bounding box & cell coordinates from canvas
 
   // ─── Box In-Between Gap Trimming (Horizontal & Vertical Spacing) ───────
   // Prepress packaging requirement: strictly Zero Gaps & Tight CAD Pack default (0.00 gap)
@@ -485,7 +488,16 @@ export default function ImpositionSection({
       if (initialSheetConfig.gapX !== undefined) setBoxGutterX(initialSheetConfig.gapX);
       if (initialSheetConfig.gapY !== undefined) setBoxGutterY(initialSheetConfig.gapY);
       if (initialSheetConfig.upOffsets) setUpOffsets(initialSheetConfig.upOffsets);
+      if (initialSheetConfig.upRotations) setUpRotations(initialSheetConfig.upRotations);
       if (initialSheetConfig.multiPageGang !== undefined) setMultiPageGang(initialSheetConfig.multiPageGang);
+      if (initialSheetConfig.isGangJob || initialSheetConfig.multiPageGang || initialSheetConfig.gangPlacements) {
+        setTrimHeader(false);
+        setTrimTop(0);
+        setTrimBottom(0);
+        setTrimLeft(0);
+        setTrimRight(0);
+        setRemoveWhiteSpace(false);
+      }
       if (initialSheetConfig.sheetOrientation) setSheetOrientation(initialSheetConfig.sheetOrientation);
       if (initialSheetConfig.isCustomFit || initialSheetConfig.name?.includes('Custom')) {
         setCustomSheet(true);
@@ -506,7 +518,7 @@ export default function ImpositionSection({
 
   // Auto-sync box trimming and zero gaps when detectedArtBox arrives
   useEffect(() => {
-    if (partMode === 'BOX' && detectedArtBox) {
+    if (partMode === 'BOX' && detectedArtBox && !initialSheetConfig?.isGangJob && !initialSheetConfig?.multiPageGang && !initialSheetConfig?.gangPlacements && !(activeJob?.productionConfig?.isGangJob || activeJob?.productionConfig?.gangFiles?.length > 1)) {
       const isInch = packagingUnit === 'inch';
       const factor = isInch ? 1 / 25.4 : 1;
       const roundFactor = isInch ? 100 : 10;
@@ -548,7 +560,7 @@ export default function ImpositionSection({
 
   // Fallback to fetch detected margins from backend if analysisData did not include vector content bounding box
   useEffect(() => {
-    if (partMode === 'BOX' && (!detectedArtBox || !detectedArtBox.leftMM) && jobId) {
+    if (partMode === 'BOX' && (!detectedArtBox || !detectedArtBox.leftMM) && jobId && !initialSheetConfig?.isGangJob && !initialSheetConfig?.multiPageGang && !initialSheetConfig?.gangPlacements && !(activeJob?.productionConfig?.isGangJob || activeJob?.productionConfig?.gangFiles?.length > 1)) {
       detectArtworkMargins(jobId).then((res) => {
         if (res.success && res.detected && res.margins) {
           const isInch = packagingUnit === 'inch';
@@ -796,21 +808,44 @@ export default function ImpositionSection({
 
   // ─── Prepress Calculations ──────────────────────────────────────────────
   const isBoxJob = partMode === 'BOX';
+  const isGang = Boolean(
+    initialSheetConfig?.isGangJob ||
+    initialSheetConfig?.multiPageGang ||
+    initialSheetConfig?.gangPlacements ||
+    activeJob?.productionConfig?.isGangJob ||
+    (activeJob?.productionConfig?.gangFiles?.length > 1) ||
+    (activeJob?.gangFiles?.length > 1) ||
+    (activeJob?.fileName?.includes('gang_combo') || activeJob?.name?.includes('gang_combo')) ||
+    multiPageGang
+  );
   const sourcePdfPageCount = parseInt(analysisData?.pageCount || activeDocument?.pageCount || activeJob?.pageCount || totalPages, 10) || 1;
-  const isMultiPageGangActive = Boolean(isBoxJob && multiPageGang && sourcePdfPageCount > 1);
+  const gangFileCount = (activeJob?.productionConfig?.gangFiles?.length) ||
+    (activeJob?.gangFiles?.length) ||
+    (initialSheetConfig?.multiFiles?.length) ||
+    (initialSheetConfig?.gangPlacements ? Object.keys(initialSheetConfig.gangPlacements).length : 0) ||
+    sourcePdfPageCount;
+
+  const isMultiPageGangActive = Boolean(isBoxJob && (multiPageGang || isGang) && sourcePdfPageCount > 1);
   const boxPagesPerSheet = Math.max(1, (parseInt(boxCols, 10) || 2) * (parseInt(boxRows, 10) || 2));
 
   const totalBookPages = parseInt(totalPages, 10) || (isBoxJob ? sourcePdfPageCount : 16);
   const layoutPages = selectedLayout;
-  const totalSignatures = isBoxJob
-    ? (isMultiPageGangActive
-        ? Math.max(1, Math.ceil(sourcePdfPageCount / boxPagesPerSheet))
-        : Math.max(1, sourcePdfPageCount))
-    : Math.max(1, Math.ceil(totalBookPages / layoutPages));
+  const totalSignatures = isGang
+    ? 1
+    : isBoxJob
+      ? (isMultiPageGangActive
+          ? Math.max(1, Math.ceil(sourcePdfPageCount / boxPagesPerSheet))
+          : Math.max(1, sourcePdfPageCount))
+      : Math.max(1, Math.ceil(totalBookPages / layoutPages));
   const totalCapacity = isBoxJob
     ? totalSignatures * boxPagesPerSheet
     : totalSignatures * layoutPages;
   const blankPaddingPages = isBoxJob ? 0 : Math.max(0, totalCapacity - totalBookPages);
+  const totalBoxesInRun = isGang
+    ? Math.max(1, gangFileCount || (parseInt(boxCols, 10) || 1) * (parseInt(boxRows, 10) || 1))
+    : isBoxJob
+      ? (isMultiPageGangActive ? Math.min(sourcePdfPageCount, boxPagesPerSheet * totalSignatures) : (parseInt(boxCols, 10) || 1) * (parseInt(boxRows, 10) || 1) * totalSignatures)
+      : totalBookPages;
 
   // Dynamic Spine Calculation (Formula: (Leaves) * Caliper + Hinge)
   const bookLeaves = Math.ceil(totalBookPages / 2);
@@ -846,7 +881,22 @@ export default function ImpositionSection({
     let flatW = 0;
     let flatH = 0;
 
-    if (detectedArtBox && (detectedArtBox.widthMM > 0 || detectedArtBox.heightMM > 0)) {
+    const isGang = Boolean(
+      initialSheetConfig?.isGangJob ||
+      initialSheetConfig?.multiPageGang ||
+      initialSheetConfig?.gangPlacements ||
+      activeJob?.productionConfig?.isGangJob ||
+      (activeJob?.productionConfig?.gangFiles?.length > 1) ||
+      (activeJob?.gangFiles?.length > 1) ||
+      multiPageGang
+    );
+
+    if (isGang) {
+      const fallbackW = sourcePdfPageWidthMM || pageViewports?.[0]?.widthMM || (isInch ? 16 * 25.4 : 406.4);
+      const fallbackH = sourcePdfPageHeightMM || pageViewports?.[0]?.heightMM || (isInch ? 11 * 25.4 : 279.4);
+      flatW = isInch ? (fallbackW / 25.4) : fallbackW;
+      flatH = isInch ? (fallbackH / 25.4) : fallbackH;
+    } else if (detectedArtBox && (detectedArtBox.widthMM > 0 || detectedArtBox.heightMM > 0)) {
       const target = (trimHeader && detectedArtBox.dielineOnly) ? detectedArtBox.dielineOnly : detectedArtBox;
       flatW = isInch ? (target.widthMM / 25.4) : target.widthMM;
       flatH = isInch ? (target.heightMM / 25.4) : target.heightMM;
@@ -869,7 +919,7 @@ export default function ImpositionSection({
       flatH: Math.round(flatH * roundFactor) / roundFactor,
       unit: packagingUnit
     };
-  }, [boxStyle, boxLength, boxWidth, boxHeight, glueTabWidth, tuckFlapHeight, sourcePdfPageWidthMM, sourcePdfPageHeightMM, packagingUnit, detectedArtBox, trimHeader]);
+  }, [boxStyle, boxLength, boxWidth, boxHeight, glueTabWidth, tuckFlapHeight, sourcePdfPageWidthMM, sourcePdfPageHeightMM, packagingUnit, detectedArtBox, trimHeader, initialSheetConfig, activeJob, multiPageGang, pageViewports]);
 
   // Effective Box Artwork Dimensions after Margin Trimming
   const effectiveBoxDimensions = useMemo(() => {
@@ -884,11 +934,21 @@ export default function ImpositionSection({
     const tRight = Math.max(0, parseFloat(trimRight) || 0) * (isInch ? 25.4 : 1);
     const hasManualTrim = (tTop > 0 || tBottom > 0 || tLeft > 0 || tRight > 0);
 
+    const isGang = Boolean(
+      initialSheetConfig?.isGangJob ||
+      initialSheetConfig?.multiPageGang ||
+      initialSheetConfig?.gangPlacements ||
+      activeJob?.productionConfig?.isGangJob ||
+      (activeJob?.productionConfig?.gangFiles?.length > 1) ||
+      (activeJob?.gangFiles?.length > 1) ||
+      multiPageGang
+    );
+
     let effW, effH;
     if (hasManualTrim) {
       effW = Math.max(20, Math.round((srcW - tLeft - tRight) * 10) / 10);
       effH = Math.max(20, Math.round((srcH - tTop - tBottom) * 10) / 10);
-    } else if (removeWhiteSpace && detectedArtBox) {
+    } else if (!isGang && removeWhiteSpace && detectedArtBox) {
       const target = (trimHeader && detectedArtBox.dielineOnly) ? detectedArtBox.dielineOnly : detectedArtBox;
       let hMM = target.heightMM;
       if (trimHeader && !detectedArtBox.dielineOnly) {
@@ -903,7 +963,7 @@ export default function ImpositionSection({
     const savedH = Math.round((tTop + tBottom) * 10) / 10;
     const savedW = Math.round((tLeft + tRight) * 10) / 10;
     return { effW, effH, savedH, savedW, srcW, srcH };
-  }, [sourcePdfPageWidthMM, sourcePdfPageHeightMM, trimTop, trimBottom, trimLeft, trimRight, packagingUnit, boxFlatDimensions, removeWhiteSpace, detectedArtBox, trimHeader, headerTrimHeight, pageViewports]);
+  }, [sourcePdfPageWidthMM, sourcePdfPageHeightMM, trimTop, trimBottom, trimLeft, trimRight, packagingUnit, boxFlatDimensions, removeWhiteSpace, detectedArtBox, trimHeader, headerTrimHeight, pageViewports, initialSheetConfig, activeJob, multiPageGang]);
 
   // Box Packaging Press Sheet Metrics
   const boxMetrics = useMemo(() => {
@@ -1052,19 +1112,64 @@ export default function ImpositionSection({
     setCustomSheet(sheetToApply.isCustom);
   };
 
-  // Handler to set custom sheet size tightly wrapping the box layout with press margins
+  // Handler to set custom sheet size tightly wrapping the placed objects/layout with press margins
   const handleFitSheetToLayout = (customMargins = null) => {
     const isInch = packagingUnit === 'inch';
+    const ml = customMargins != null ? customMargins : (parseFloat(marginLeft) || 6.35);
+    const mr = customMargins != null ? customMargins : (parseFloat(marginRight) || 6.35);
+    const mt = customMargins != null ? customMargins : (parseFloat(marginTop) || 6.35);
+    const mb = customMargins != null ? customMargins : (parseFloat(marginBottom) || 6.35);
+
+    // If activeLayoutBounds is available from the canvas preview (accounting for drag & manual placement)
+    const activeCells = (activeLayoutBounds?.cells || []).filter(c => !c.isSlotEmpty);
+    if (activeCells.length > 0) {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      activeCells.forEach(cell => {
+        if (cell.x < minX) minX = cell.x;
+        if (cell.x + cell.w > maxX) maxX = cell.x + cell.w;
+        if (cell.y < minY) minY = cell.y;
+        if (cell.y + cell.h > maxY) maxY = cell.y + cell.h;
+      });
+
+      const layoutW = maxX - minX;
+      const layoutH = maxY - minY;
+      const fitW = Math.round((layoutW + ml + mr) * 10) / 10;
+      const fitH = Math.round((layoutH + mt + mb) * 10) / 10;
+
+      // Normalize drag offsets so placed objects anchor precisely with margins ml and mt
+      const deltaX = ml - minX;
+      const deltaY = mt - minY;
+      if (Math.abs(deltaX) > 0.1 || Math.abs(deltaY) > 0.1) {
+        setUpOffsets(prev => {
+          const next = { ...prev };
+          activeCells.forEach(c => {
+            const cur = next[c.idx] || { x: 0, y: 0 };
+            next[c.idx] = {
+              x: Math.round((cur.x + deltaX) * 10) / 10,
+              y: Math.round((cur.y + deltaY) * 10) / 10
+            };
+          });
+          return next;
+        });
+      }
+
+      setSheetPreset('CUSTOM');
+      setCustomSheet(true);
+      setSheetWidth(fitW);
+      setSheetHeight(fitH);
+      setMarginDetectionResult({
+        success: true,
+        msg: `📐 Press Sheet auto-sized to placed objects: ${fitW} × ${fitH} mm (${(fitW / 25.4).toFixed(2)}" × ${(fitH / 25.4).toFixed(2)}")`
+      });
+      return;
+    }
+
     const c = Math.max(1, parseInt(boxCols, 10) || 2);
     const r = Math.max(1, parseInt(boxRows, 10) || 2);
     const effW = effectiveBoxDimensions.effW;
     const effH = effectiveBoxDimensions.effH;
     const gx = isInch ? (parseFloat(boxGutterX) || 0) * 25.4 : (parseFloat(boxGutterX) || 0);
     const gy = isInch ? (parseFloat(boxGutterY) || 0) * 25.4 : (parseFloat(boxGutterY) || 0);
-    const ml = customMargins != null ? customMargins : (parseFloat(marginLeft) || 6.35);
-    const mr = customMargins != null ? customMargins : (parseFloat(marginRight) || 6.35);
-    const mt = customMargins != null ? customMargins : (parseFloat(marginTop) || 6.35);
-    const mb = customMargins != null ? customMargins : (parseFloat(marginBottom) || 6.35);
 
     const layoutW = c * effW + (c - 1) * gx;
     const layoutH = r * effH + (r - 1) * gy;
@@ -1077,7 +1182,7 @@ export default function ImpositionSection({
     setSheetHeight(fitH);
     setMarginDetectionResult({
       success: true,
-      msg: `📐 Sheet custom-sized to tight layout: ${fitW} × ${fitH} mm (${(fitW / 25.4).toFixed(2)}" × ${(fitH / 25.4).toFixed(2)}")`
+      msg: `📐 Press Sheet auto-sized to tight layout: ${fitW} × ${fitH} mm (${(fitW / 25.4).toFixed(2)}" × ${(fitH / 25.4).toFixed(2)}")`
     });
   };
 
@@ -1835,10 +1940,19 @@ export default function ImpositionSection({
     const isBoxMode = partMode === 'BOX';
     const isInchPackaging = isBoxMode && packagingUnit === 'inch';
     const trimFactor = isInchPackaging ? 25.4 : 1;
-    const tTopMM = (parseFloat(trimTop) || 0) * trimFactor;
-    const tBottomMM = (parseFloat(trimBottom) || 0) * trimFactor;
-    const tLeftMM = (parseFloat(trimLeft) || 0) * trimFactor;
-    const tRightMM = (parseFloat(trimRight) || 0) * trimFactor;
+    const isGangJobActive = Boolean(
+      initialSheetConfig?.isGangJob ||
+      initialSheetConfig?.multiPageGang ||
+      initialSheetConfig?.gangPlacements ||
+      activeJob?.productionConfig?.isGangJob ||
+      (activeJob?.productionConfig?.gangFiles?.length > 1) ||
+      (activeJob?.gangFiles?.length > 1) ||
+      multiPageGang
+    );
+    const tTopMM = isGangJobActive ? 0 : (parseFloat(trimTop) || 0) * trimFactor;
+    const tBottomMM = isGangJobActive ? 0 : (parseFloat(trimBottom) || 0) * trimFactor;
+    const tLeftMM = isGangJobActive ? 0 : (parseFloat(trimLeft) || 0) * trimFactor;
+    const tRightMM = isGangJobActive ? 0 : (parseFloat(trimRight) || 0) * trimFactor;
     const gxMM = isBoxMode 
       ? (isInchPackaging 
           ? ((parseFloat(boxGutterX) != null && !isNaN(parseFloat(boxGutterX))) ? parseFloat(boxGutterX) * 25.4 : 0) 
@@ -1914,8 +2028,33 @@ export default function ImpositionSection({
         layoutShiftX: parseFloat(layoutShiftX) || 0,
         layoutShiftY: parseFloat(layoutShiftY) || 0,
         upOffsets: upOffsets || {},
+        upRotations: upRotations || {},
         pageAllocation: pageAllocation || {},
         multiPageGang: Boolean(multiPageGang && sourcePdfPageCount > 1),
+        gangPlacements: (() => {
+          const live = {};
+          if (activeLayoutBounds?.cells?.length > 0) {
+            activeLayoutBounds.cells.forEach((cell, idx) => {
+              if (cell.isSlotEmpty || cell.page === null || cell.page === undefined) return;
+              live[cell.idx ?? idx] = {
+                xMM: Math.round(cell.x * 10) / 10,
+                yMM: Math.round(cell.y * 10) / 10,
+                visualWidthMM: Math.round(cell.w * 10) / 10,
+                visualHeightMM: Math.round(cell.h * 10) / 10,
+                widthMM: Math.round((cell.rawW || cell.w) * 10) / 10,
+                heightMM: Math.round((cell.rawH || cell.h) * 10) / 10,
+                rotation: cell.rot || 0,
+                pageNumber: cell.page || (idx + 1)
+              };
+            });
+          }
+          const isG = Boolean(initialSheetConfig?.isGangJob || multiPageGang || initialSheetConfig?.gangPlacements || activeJob?.productionConfig?.isGangJob || (activeJob?.productionConfig?.gangFiles?.length > 1));
+          const hasManual = Object.keys(upOffsets || {}).some(k => upOffsets[k]?.x || upOffsets[k]?.y) || hasManualDrag;
+          return (isG || hasManual) && Object.keys(live).length > 0
+            ? live
+            : (initialSheetConfig?.gangPlacements || undefined);
+        })(),
+        isGangJob: Boolean(initialSheetConfig?.isGangJob || multiPageGang || initialSheetConfig?.gangPlacements || activeJob?.productionConfig?.isGangJob || (activeJob?.productionConfig?.gangFiles?.length > 1)),
         gutterX: gxMM,
         gutterY: gyMM,
         orderQuantity: parseInt(orderQuantity, 10) || 1000
@@ -2019,8 +2158,8 @@ export default function ImpositionSection({
 
   const isBoxModeActive = partMode === 'BOX';
   const hasManualDrag = isBoxModeActive && (
-    Object.keys(upOffsets || {}).some(k => Boolean(upOffsets[k]?.x || upOffsets[k]?.y)) ||
-    Boolean(layoutShiftX || layoutShiftY)
+    Object.keys(upOffsets || {}).some(k => Math.abs(parseFloat(upOffsets[k]?.x) || 0) > 0.5 || Math.abs(parseFloat(upOffsets[k]?.y) || 0) > 0.5) ||
+    Boolean(Math.abs(parseFloat(layoutShiftX) || 0) > 0.5 || Math.abs(parseFloat(layoutShiftY) || 0) > 0.5)
   );
 
   return (
@@ -2141,6 +2280,8 @@ export default function ImpositionSection({
             </span>
             <div className="flex items-center gap-1.5 flex-wrap">
               {[
+                { name: '20×23"', label: '20×23"', ups: '2/4/5 UPS', badge: 'Max Utility', w: 508, h: 584.2, cols: 2, rows: 2 },
+                { name: '20×26"', label: '20×26"', ups: '4/5 UPS', badge: 'Mid Sheet', w: 508, h: 660.4, cols: 2, rows: 2 },
                 { name: '20×28"', label: '20×28"', ups: '2 UPS', badge: 'Min Sheet', w: 508, h: 711.2, cols: 2, rows: 1 },
                 { name: '20×30"', label: '20×30"', ups: '3 UPS', badge: 'High Yield', w: 508, h: 762, cols: 3, rows: 1 },
                 { name: '23×36"', label: '23×36"', ups: '4/6 UPS', w: 584, h: 914, cols: 2, rows: 2 },
@@ -2656,28 +2797,174 @@ export default function ImpositionSection({
                 <span className="text-xs font-mono text-slate-200 font-bold block">
                   Box N-Up Grid & Laying Pattern
                 </span>
-                <div className="grid grid-cols-2 gap-2">
+
+                {/* Gang Run Ups & Layout Quick Selector */}
+                {(initialSheetConfig?.isGangJob || activeJob?.productionConfig?.isGangJob || (activeJob?.gangFiles?.length > 1) || multiPageGang) && (
+                  <div className="p-2 rounded-lg bg-[#141C2A] border border-cyan-500/30 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-mono">
+                      <span className="text-cyan-300 font-bold flex items-center gap-1">
+                        <Layers className="w-3.5 h-3.5 text-cyan-400" />
+                        <span>Gang Run Ups:</span>
+                      </span>
+                      <span className="text-white font-extrabold bg-cyan-950/80 px-2 py-0.5 rounded border border-cyan-500/40">
+                        {boxCols * boxRows} Ups on Sheet ({boxCols}×{boxRows})
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 pt-1 flex-wrap">
+                      {(() => {
+                        const n = Math.max(2, sourcePdfPageCount || (activeJob?.gangFiles?.length) || 4);
+                        const is2x2 = n >= 3;
+                        return (
+                          <>
+                            {is2x2 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const c = 2;
+                                  const r = Math.ceil(n / c);
+                                  setBoxCols(c);
+                                  setBoxRows(r);
+                                  setUpOffsets({});
+                                  setLayoutShiftX(0);
+                                  setLayoutShiftY(0);
+                                  setTimeout(() => handleFitSheetToLayout(), 50);
+                                }}
+                                className={`py-1.5 px-2 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${
+                                  boxCols === 2 && boxRows === Math.ceil(n / 2)
+                                    ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm shadow-cyan-500/20'
+                                    : 'bg-[#10141D] text-slate-300 border-[#233045] hover:text-white hover:border-slate-500'
+                                }`}
+                                title={`2×${Math.ceil(n / 2)} Balanced Grid`}
+                              >
+                                ⊞ {n}-Up Grid (2×{Math.ceil(n / 2)})
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBoxCols(n);
+                                setBoxRows(1);
+                                setUpOffsets({});
+                                setLayoutShiftX(0);
+                                setLayoutShiftY(0);
+                                setTimeout(() => handleFitSheetToLayout(), 50);
+                              }}
+                              className={`py-1.5 px-2 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${
+                                boxCols === n && boxRows === 1
+                                  ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm shadow-cyan-500/20'
+                                  : 'bg-[#10141D] text-slate-300 border-[#233045] hover:text-white hover:border-slate-500'
+                              }`}
+                              title={`${n} Columns side-by-side horizontal (${n}×1)`}
+                            >
+                              ↔️ {n} Columns ({n}×1)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBoxCols(1);
+                                setBoxRows(n);
+                                setUpOffsets({});
+                                setLayoutShiftX(0);
+                                setLayoutShiftY(0);
+                                setTimeout(() => handleFitSheetToLayout(), 50);
+                              }}
+                              className={`py-1.5 px-2 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${
+                                boxCols === 1 && boxRows === n
+                                  ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm shadow-cyan-500/20'
+                                  : 'bg-[#10141D] text-slate-300 border-[#233045] hover:text-white hover:border-slate-500'
+                              }`}
+                              title={`1 Column vertical stacked (1×${n})`}
+                            >
+                              ↕️ 1 Column (1×{n})
+                            </button>
+                          </>
+                        );
+                      })()}
+                    </div>
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-2 pt-1">
                   <div>
-                    <span className="text-[9px] font-mono text-slate-400 block mb-0.5">Columns (C):</span>
-                    <input
-                      type="number"
-                      min="1"
-                      max="10"
-                      value={boxCols}
-                      onChange={(e) => setBoxCols(parseInt(e.target.value, 10) || 1)}
-                      className="w-full bg-[#141C2A] border border-[#233045] rounded-lg px-2 py-1 text-xs font-mono text-white"
-                    />
+                    <div className="flex items-center justify-between mb-0.5">
+                      <span className="text-[9px] font-mono text-slate-400">Columns (C):</span>
+                      <span className="text-[10px] font-mono font-bold text-cyan-300">{boxCols} Col{boxCols > 1 ? 's' : ''}</span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = Math.max(1, (parseInt(boxCols, 10) || 1) - 1);
+                          setBoxCols(next);
+                          setTimeout(() => handleFitSheetToLayout(), 50);
+                        }}
+                        className="w-7 h-7 rounded bg-[#10141D] hover:bg-slate-700 border border-[#233045] text-white text-xs font-bold flex items-center justify-center cursor-pointer transition-all"
+                      >
+                        -
+                      </button>
+                      <input
+                        type="number"
+                        min="1"
+                        max="10"
+                        value={boxCols}
+                        onChange={(e) => {
+                          const val = parseInt(e.target.value, 10) || 1;
+                          setBoxCols(val);
+                        }}
+                        className="flex-1 text-center bg-[#141C2A] border border-[#233045] rounded px-1.5 py-1 text-xs font-mono text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = Math.min(10, (parseInt(boxCols, 10) || 1) + 1);
+                          setBoxCols(next);
+                          setTimeout(() => handleFitSheetToLayout(), 50);
+                        }}
+                        className="w-7 h-7 rounded bg-[#10141D] hover:bg-cyan-600 border border-[#233045] hover:border-cyan-400 text-white text-xs font-bold flex items-center justify-center cursor-pointer transition-all"
+                      >
+                        +
+                      </button>
+                    </div>
                   </div>
                   <div>
-                    <span className="text-[9px] font-mono text-slate-400 block mb-0.5">Rows (R):</span>
-                    <input
-                      type="number"
-                      min="1"
-                      max="10"
-                      value={boxRows}
-                      onChange={(e) => setBoxRows(parseInt(e.target.value, 10) || 1)}
-                      className="w-full bg-[#141C2A] border border-[#233045] rounded-lg px-2 py-1 text-xs font-mono text-white"
-                    />
+                    <div className="flex items-center justify-between mb-0.5">
+                      <span className="text-[9px] font-mono text-slate-400">Rows (R):</span>
+                      <span className="text-[10px] font-mono font-bold text-cyan-300">{boxRows} Row{boxRows > 1 ? 's' : ''}</span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = Math.max(1, (parseInt(boxRows, 10) || 1) - 1);
+                          setBoxRows(next);
+                          setTimeout(() => handleFitSheetToLayout(), 50);
+                        }}
+                        className="w-7 h-7 rounded bg-[#10141D] hover:bg-slate-700 border border-[#233045] text-white text-xs font-bold flex items-center justify-center cursor-pointer transition-all"
+                      >
+                        -
+                      </button>
+                      <input
+                        type="number"
+                        min="1"
+                        max="10"
+                        value={boxRows}
+                        onChange={(e) => {
+                          const val = parseInt(e.target.value, 10) || 1;
+                          setBoxRows(val);
+                        }}
+                        className="flex-1 text-center bg-[#141C2A] border border-[#233045] rounded px-1.5 py-1 text-xs font-mono text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = Math.min(10, (parseInt(boxRows, 10) || 1) + 1);
+                          setBoxRows(next);
+                          setTimeout(() => handleFitSheetToLayout(), 50);
+                        }}
+                        className="w-7 h-7 rounded bg-[#10141D] hover:bg-cyan-600 border border-[#233045] hover:border-cyan-400 text-white text-xs font-bold flex items-center justify-center cursor-pointer transition-all"
+                      >
+                        +
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -4913,14 +5200,14 @@ export default function ImpositionSection({
                 trimBottom: parseFloat(trimBottom) || 0,
                 trimLeft: parseFloat(trimLeft) || 0,
                 trimRight: parseFloat(trimRight) || 0,
-                trimTopMM: (parseFloat(trimTop) || 0) > 0 ? (parseFloat(trimTop) * (packagingUnit === 'inch' ? 25.4 : 1)) : ((trimHeader && detectedArtBox?.dielineOnly?.topMM) || detectedArtBox?.topMM || 0),
-                trimBottomMM: (parseFloat(trimBottom) || 0) > 0 ? (parseFloat(trimBottom) * (packagingUnit === 'inch' ? 25.4 : 1)) : (detectedArtBox?.dielineOnly?.bottomMM || detectedArtBox?.bottomMM || 0),
-                trimLeftMM: (parseFloat(trimLeft) || 0) > 0 ? (parseFloat(trimLeft) * (packagingUnit === 'inch' ? 25.4 : 1)) : (detectedArtBox?.dielineOnly?.leftMM || detectedArtBox?.leftMM || 0),
-                trimRightMM: (parseFloat(trimRight) || 0) > 0 ? (parseFloat(trimRight) * (packagingUnit === 'inch' ? 25.4 : 1)) : (detectedArtBox?.dielineOnly?.rightMM || detectedArtBox?.rightMM || 0),
-                cropTopMM: (parseFloat(trimTop) || 0) > 0 ? (parseFloat(trimTop) * (packagingUnit === 'inch' ? 25.4 : 1)) : ((trimHeader && detectedArtBox?.dielineOnly?.topMM) || detectedArtBox?.topMM || 0),
-                cropBottomMM: (parseFloat(trimBottom) || 0) > 0 ? (parseFloat(trimBottom) * (packagingUnit === 'inch' ? 25.4 : 1)) : (detectedArtBox?.dielineOnly?.bottomMM || detectedArtBox?.bottomMM || 0),
-                cropLeftMM: (parseFloat(trimLeft) || 0) > 0 ? (parseFloat(trimLeft) * (packagingUnit === 'inch' ? 25.4 : 1)) : (detectedArtBox?.dielineOnly?.leftMM || detectedArtBox?.leftMM || 0),
-                cropRightMM: (parseFloat(trimRight) || 0) > 0 ? (parseFloat(trimRight) * (packagingUnit === 'inch' ? 25.4 : 1)) : (detectedArtBox?.dielineOnly?.rightMM || detectedArtBox?.rightMM || 0),
+                trimTopMM: (parseFloat(trimTop) || 0) > 0 ? (parseFloat(trimTop) * (packagingUnit === 'inch' ? 25.4 : 1)) : ((!initialSheetConfig?.isGangJob && !multiPageGang && !activeJob?.productionConfig?.isGangJob && !(activeJob?.gangFiles?.length > 1) && removeWhiteSpace) ? ((trimHeader && detectedArtBox?.dielineOnly?.topMM) || detectedArtBox?.topMM || 0) : 0),
+                trimBottomMM: (parseFloat(trimBottom) || 0) > 0 ? (parseFloat(trimBottom) * (packagingUnit === 'inch' ? 25.4 : 1)) : ((!initialSheetConfig?.isGangJob && !multiPageGang && !activeJob?.productionConfig?.isGangJob && !(activeJob?.gangFiles?.length > 1) && removeWhiteSpace) ? (detectedArtBox?.dielineOnly?.bottomMM || detectedArtBox?.bottomMM || 0) : 0),
+                trimLeftMM: (parseFloat(trimLeft) || 0) > 0 ? (parseFloat(trimLeft) * (packagingUnit === 'inch' ? 25.4 : 1)) : ((!initialSheetConfig?.isGangJob && !multiPageGang && !activeJob?.productionConfig?.isGangJob && !(activeJob?.gangFiles?.length > 1) && removeWhiteSpace) ? (detectedArtBox?.dielineOnly?.leftMM || detectedArtBox?.leftMM || 0) : 0),
+                trimRightMM: (parseFloat(trimRight) || 0) > 0 ? (parseFloat(trimRight) * (packagingUnit === 'inch' ? 25.4 : 1)) : ((!initialSheetConfig?.isGangJob && !multiPageGang && !activeJob?.productionConfig?.isGangJob && !(activeJob?.gangFiles?.length > 1) && removeWhiteSpace) ? (detectedArtBox?.dielineOnly?.rightMM || detectedArtBox?.rightMM || 0) : 0),
+                cropTopMM: (parseFloat(trimTop) || 0) > 0 ? (parseFloat(trimTop) * (packagingUnit === 'inch' ? 25.4 : 1)) : ((!initialSheetConfig?.isGangJob && !multiPageGang && !activeJob?.productionConfig?.isGangJob && !(activeJob?.gangFiles?.length > 1) && removeWhiteSpace) ? ((trimHeader && detectedArtBox?.dielineOnly?.topMM) || detectedArtBox?.topMM || 0) : 0),
+                cropBottomMM: (parseFloat(trimBottom) || 0) > 0 ? (parseFloat(trimBottom) * (packagingUnit === 'inch' ? 25.4 : 1)) : ((!initialSheetConfig?.isGangJob && !multiPageGang && !activeJob?.productionConfig?.isGangJob && !(activeJob?.gangFiles?.length > 1) && removeWhiteSpace) ? (detectedArtBox?.dielineOnly?.bottomMM || detectedArtBox?.bottomMM || 0) : 0),
+                cropLeftMM: (parseFloat(trimLeft) || 0) > 0 ? (parseFloat(trimLeft) * (packagingUnit === 'inch' ? 25.4 : 1)) : ((!initialSheetConfig?.isGangJob && !multiPageGang && !activeJob?.productionConfig?.isGangJob && !(activeJob?.gangFiles?.length > 1) && removeWhiteSpace) ? (detectedArtBox?.dielineOnly?.leftMM || detectedArtBox?.leftMM || 0) : 0),
+                cropRightMM: (parseFloat(trimRight) || 0) > 0 ? (parseFloat(trimRight) * (packagingUnit === 'inch' ? 25.4 : 1)) : ((!initialSheetConfig?.isGangJob && !multiPageGang && !activeJob?.productionConfig?.isGangJob && !(activeJob?.gangFiles?.length > 1) && removeWhiteSpace) ? (detectedArtBox?.dielineOnly?.rightMM || detectedArtBox?.rightMM || 0) : 0),
                 gutterX: partMode === 'BOX' ? (packagingUnit === 'inch' ? (parseFloat(boxGutterX) || 0) * 25.4 : (parseFloat(boxGutterX) || 0)) : gutterX,
                 gutterY: partMode === 'BOX' ? (packagingUnit === 'inch' ? (parseFloat(boxGutterY) || 0) * 25.4 : (parseFloat(boxGutterY) || 0)) : gutterY,
                 interlockMode,
@@ -4947,12 +5234,21 @@ export default function ImpositionSection({
                   [upIdx]: { x, y }
                 }));
               }}
+              upRotations={upRotations}
+              onUpRotationChange={(upIdx, rot) => {
+                setUpRotations(prev => ({
+                  ...prev,
+                  [upIdx]: rot
+                }));
+              }}
               selectedUpIndex={selectedUpIndex}
               onSelectUp={(upIdx) => setSelectedUpIndex(upIdx)}
               onSwapUps={handleSwapUps}
               onPageChangeForUp={handlePageChangeForUp}
               pageAllocation={pageAllocation}
               multiPageGang={Boolean(multiPageGang && sourcePdfPageCount > 1)}
+              onLayoutCalculated={(bounds) => setActiveLayoutBounds(bounds)}
+              onFitSheetToObjects={() => handleFitSheetToLayout()}
             />
           </div>
         </div>
@@ -5342,11 +5638,13 @@ export default function ImpositionSection({
                 <span>
                   {partMode === 'COVER'
                     ? 'Generate Cover Spread'
-                    : hasManualDrag
-                      ? `🖐️ Impose (Manual Imposition - ${boxMetrics.boxesPerSheet * totalBookPages} Boxes Drag Layout)`
-                      : partMode === 'BOX'
-                        ? `Impose ${boxMetrics.boxesPerSheet * totalBookPages} Boxes (${totalBookPages} Sheets × ${boxMetrics.boxesPerSheet}-Up)`
-                        : `Impose ${totalSignatures} Book Signatures`}
+                    : isGang
+                      ? `🖨️ Impose Gang Sheet (${totalBoxesInRun} Artworks • 1 Sheet)`
+                      : hasManualDrag
+                        ? `🖐️ Impose (Manual Imposition - ${totalBoxesInRun} Boxes Drag Layout)`
+                        : partMode === 'BOX'
+                          ? `Impose ${totalBoxesInRun} Boxes (${totalSignatures} ${totalSignatures === 1 ? 'Sheet' : 'Sheets'} × ${boxMetrics.boxesPerSheet}-Up)`
+                          : `Impose ${totalSignatures} Book Signatures`}
                 </span>
                 <ArrowRight className="w-4 h-4" />
               </>

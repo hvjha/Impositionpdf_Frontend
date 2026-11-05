@@ -1,5 +1,5 @@
 import React, { useMemo, useState, useRef, useEffect } from 'react';
-import { Eye, EyeOff, BookOpen, Layers, Bookmark, Package, Move } from 'lucide-react';
+import { Eye, EyeOff, BookOpen, Layers, Bookmark, Package, Move, Maximize2 } from 'lucide-react';
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * CIP4 / PREPS STANDARD FOLD PATTERN DEFINITIONS FOR FRONTEND PREVIEW
@@ -618,12 +618,16 @@ export default function SheetPreview({
   onLayoutShiftChange = null,
   upOffsets = {},
   onUpOffsetChange = null,
+  upRotations = {},
+  onUpRotationChange = null,
   selectedUpIndex = null,
   onSelectUp = null,
   onSwapUps = null,
   onPageChangeForUp = null,
   pageAllocation = {},
-  multiPageGang = false
+  multiPageGang = false,
+  onLayoutCalculated = null,
+  onFitSheetToObjects = null
 }) {
   const [activeSide, setActiveSide] = useState('FRONT');
   const [showMargins, setShowMargins] = useState(true);
@@ -795,21 +799,10 @@ export default function SheetPreview({
     const effW = isRot ? effBoxH_mm : effBoxW_mm;
     const effH = isRot ? effBoxW_mm : effBoxH_mm;
 
-    // When in box mode, use exact box footprint rather than artificially stretching cells
-    const cellW = isBox ? effW : Math.max(10, (printableW - gx * (c - 1)) / c);
-    const cellH = isBox ? effH : Math.max(10, (printableH - gy * (r - 1)) / r);
-
-    // Center the complete box grid within printable area, plus any interactive drag/nudge offset
-    const layoutW_calc = c * cellW + (c - 1) * gx;
-    const layoutH_calc = r * cellH + (r - 1) * gy;
-    const customShiftX = parseFloat(layoutShiftX || boxParams?.layoutShiftX || 0);
-    const customShiftY = parseFloat(layoutShiftY || boxParams?.layoutShiftY || 0);
-    const startX = ml + Math.max(0, (printableW - layoutW_calc) / 2) + customShiftX;
-    const startY = mt + Math.max(0, (printableH - layoutH_calc) / 2) + customShiftY;
-
-    const cells = [];
     const interlockMode = boxParams?.interlockMode || 'STANDARD';
 
+    // Phase 1: Determine page assignment, rotation, and dimensions for every cell
+    const cellMeta = [];
     for (let row = 0; row < r; row++) {
       for (let col = 0; col < c; col++) {
         const idx = row * c + col;
@@ -823,6 +816,9 @@ export default function SheetPreview({
         } else if (interlockMode === 'HEAD_TO_HEAD') {
           rot = (row % 2 === 0) ? 180 : 0;
         }
+
+        const indRot = Number(upRotations?.[idx] ?? upRotations?.[String(idx)] ?? 0);
+        rot = (rot + indRot) % 360;
 
         let shiftX = 0;
         let shiftY = 0;
@@ -862,22 +858,102 @@ export default function SheetPreview({
           }
         }
 
-        cells.push({
+        // Determine this artwork's true physical dimensions
+        const pageIdx = assignedPage ? assignedPage - 1 : 0;
+        const rawW = pageViewports?.[pageIdx]?.widthMM 
+          || boxParams?.gangFiles?.[pageIdx]?.widthMM 
+          || effBoxW_mm;
+        const rawH = pageViewports?.[pageIdx]?.heightMM 
+          || boxParams?.gangFiles?.[pageIdx]?.heightMM 
+          || effBoxH_mm;
+
+        const isCellRot = rot === 90 || rot === 270;
+        const itemW = isCellRot ? rawH : rawW;
+        const itemH = isCellRot ? rawW : rawH;
+
+        cellMeta.push({
           row,
           col,
-          x: startX + col * (cellW + gx) + shiftX + upOffsetX,
-          y: startY + row * (cellH + gy) - shiftY + upOffsetY,
-          w: cellW,
-          h: cellH,
-          rot,
           idx,
-          page: assignedPage,
-          isSlotEmpty,
+          rot,
+          shiftX,
+          shiftY,
           upOffsetX,
-          upOffsetY
+          upOffsetY,
+          assignedPage,
+          isSlotEmpty,
+          rawW,
+          rawH,
+          itemW: isBox ? itemW : Math.max(10, (printableW - gx * (c - 1)) / c),
+          itemH: isBox ? itemH : Math.max(10, (printableH - gy * (r - 1)) / r)
         });
       }
     }
+
+    // Phase 2: Compute per-column widths and per-row heights to prevent any overlapping
+    const colWidths = new Array(c).fill(0);
+    const rowHeights = new Array(r).fill(0);
+
+    cellMeta.forEach(cm => {
+      if (!cm.isSlotEmpty) {
+        colWidths[cm.col] = Math.max(colWidths[cm.col], cm.itemW);
+        rowHeights[cm.row] = Math.max(rowHeights[cm.row], cm.itemH);
+      }
+    });
+
+    // Fallbacks for empty columns or rows
+    for (let j = 0; j < c; j++) {
+      if (colWidths[j] === 0) colWidths[j] = effW;
+    }
+    for (let k = 0; k < r; k++) {
+      if (rowHeights[k] === 0) rowHeights[k] = effH;
+    }
+
+    const colStartX = [0];
+    for (let j = 1; j < c; j++) {
+      colStartX[j] = colStartX[j - 1] + colWidths[j - 1] + gx;
+    }
+    const layoutW_calc = colStartX[c - 1] + colWidths[c - 1];
+
+    const rowStartY = [0];
+    for (let k = 1; k < r; k++) {
+      rowStartY[k] = rowStartY[k - 1] + rowHeights[k - 1] + gy;
+    }
+    const layoutH_calc = rowStartY[r - 1] + rowHeights[r - 1];
+
+    const customShiftX = parseFloat(layoutShiftX || boxParams?.layoutShiftX || 0);
+    const customShiftY = parseFloat(layoutShiftY || boxParams?.layoutShiftY || 0);
+    const startX = ml + Math.max(0, (printableW - layoutW_calc) / 2) + customShiftX;
+    const startY = mt + Math.max(0, (printableH - layoutH_calc) / 2) + customShiftY;
+
+    // Phase 3: Build final cells positioned cleanly without overlap
+    const cells = cellMeta.map(cm => {
+      const slotX = startX + colStartX[cm.col];
+      const slotY = startY + rowStartY[cm.row];
+      // Center within its slot cell
+      const baseCellX = slotX + Math.max(0, (colWidths[cm.col] - cm.itemW) / 2);
+      const baseCellY = slotY + Math.max(0, (rowHeights[cm.row] - cm.itemH) / 2);
+
+      return {
+        row: cm.row,
+        col: cm.col,
+        x: baseCellX + cm.shiftX + cm.upOffsetX,
+        y: baseCellY - cm.shiftY + cm.upOffsetY,
+        w: cm.itemW,
+        h: cm.itemH,
+        rawW: cm.rawW,
+        rawH: cm.rawH,
+        rot: cm.rot,
+        idx: cm.idx,
+        page: cm.assignedPage,
+        isSlotEmpty: cm.isSlotEmpty,
+        upOffsetX: cm.upOffsetX,
+        upOffsetY: cm.upOffsetY
+      };
+    });
+
+    const cellW = colWidths[0] || effW;
+    const cellH = rowHeights[0] || effH;
 
     const flatW = parseFloat(boxParams?.flatWidth) || (isInch ? cellW / 25.4 : cellW);
     const flatH = parseFloat(boxParams?.flatHeight) || (isInch ? cellH / 25.4 : cellH);
@@ -886,17 +962,19 @@ export default function SheetPreview({
     const efficiencyPct = Math.min(100, Math.round((boxArea / sheetArea) * 1000) / 10);
     const wastePct = Math.round((100 - efficiencyPct) * 10) / 10;
 
-    // Calculate layout bounding box
+    // Calculate layout bounding box (considering non-empty cells)
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    cells.forEach(cell => {
+    const activeCellsForBounds = cells.filter(c => !c.isSlotEmpty);
+    const targetCells = activeCellsForBounds.length > 0 ? activeCellsForBounds : cells;
+    targetCells.forEach(cell => {
       if (cell.x < minX) minX = cell.x;
       if (cell.x + cell.w > maxX) maxX = cell.x + cell.w;
       if (cell.y < minY) minY = cell.y;
       if (cell.y + cell.h > maxY) maxY = cell.y + cell.h;
     });
 
-    const layoutW_mm = maxX - minX;
-    const layoutH_mm = maxY - minY;
+    const layoutW_mm = isFinite(maxX - minX) ? Math.max(0, maxX - minX) : 0;
+    const layoutH_mm = isFinite(maxY - minY) ? Math.max(0, maxY - minY) : 0;
     const dimW_text = isInch ? `${(layoutW_mm / 25.4).toFixed(2)}"` : `${layoutW_mm.toFixed(1)} mm`;
     const dimH_text = isInch ? `${(layoutH_mm / 25.4).toFixed(2)}"` : `${layoutH_mm.toFixed(1)} mm`;
     const sheetW_in = Math.round(sw / 25.4);
@@ -915,6 +993,21 @@ export default function SheetPreview({
     partMode, sheetIndex, pageViewports, upOffsets, liveDragOffset, layoutShiftX,
     layoutShiftY, pageAllocation, multiPageGang, pageRotation
   ]);
+
+  // Notify parent component about current calculated layout bounding box
+  useEffect(() => {
+    if (partMode === 'BOX' && boxLayout && onLayoutCalculated) {
+      onLayoutCalculated({
+        cells: boxLayout.cells,
+        minX: boxLayout.minX,
+        maxX: boxLayout.maxX,
+        minY: boxLayout.minY,
+        maxY: boxLayout.maxY,
+        layoutW_mm: boxLayout.layoutW_mm,
+        layoutH_mm: boxLayout.layoutH_mm
+      });
+    }
+  }, [partMode, boxLayout?.layoutW_mm, boxLayout?.layoutH_mm, boxLayout?.minX, boxLayout?.minY, boxLayout?.maxX, boxLayout?.maxY, boxLayout?.cells, onLayoutCalculated]);
 
   // ─── Total Signatures / Forms ───────────────────────────────────────────
   const layoutPagesCount = parseInt(selectedLayout, 10) || 16;
@@ -945,8 +1038,20 @@ export default function SheetPreview({
   const pad = isBoxMode ? 32 : 24;
   const sw = partMode === 'COVER' ? coverLayout.sw : (partMode === 'BOX' ? boxLayout.sw : textLayout.sw);
   const sh = partMode === 'COVER' ? coverLayout.sh : (partMode === 'BOX' ? boxLayout.sh : textLayout.sh);
-  const vbW = sw + pad * 2;
-  const vbH = sh + pad * 2;
+  let vbMinX = 0;
+  let vbMinY = 0;
+  let vbW = sw + pad * 2;
+  let vbH = sh + pad * 2;
+  if (isBoxMode && boxLayout) {
+    const overflowL = Math.max(0, -boxLayout.minX + pad);
+    const overflowT = Math.max(0, -boxLayout.minY + pad);
+    const overflowR = Math.max(0, (boxLayout.maxX || 0) - sw + pad);
+    const overflowB = Math.max(0, (boxLayout.maxY || 0) - sh + pad);
+    vbMinX = -overflowL;
+    vbMinY = -overflowT;
+    vbW = sw + pad * 2 + overflowL + overflowR;
+    vbH = sh + pad * 2 + overflowT + overflowB;
+  }
 
   const currentSigStart = (parseInt(sheetIndex, 10) || 0) * layoutPagesCount + 1;
   const currentSigEnd = Math.min(currentSigStart + layoutPagesCount - 1, totalBookPages);
@@ -973,10 +1078,11 @@ export default function SheetPreview({
         const mr = boxLayout.mr || 0;
         const mt = boxLayout.mt || 0;
         const mb = boxLayout.mb || 0;
-        const minX = Math.max(0, ml);
-        const maxX = Math.max(minX, boxLayout.sw - mr - draggingTarget.cellW);
-        const minY = Math.max(0, mt);
-        const maxY = Math.max(minY, boxLayout.sh - mb - draggingTarget.cellH);
+        // Allow free positioning across canvas beyond sheet edge so operator can arrange & fit sheet
+        const minX = -150;
+        const maxX = boxLayout.sw + 300;
+        const minY = -150;
+        const maxY = boxLayout.sh + 300;
 
         const targetAbsX = Math.max(minX, Math.min(maxX, draggingTarget.baseX + rawX));
         const targetAbsY = Math.max(minY, Math.min(maxY, draggingTarget.baseY + rawY));
@@ -987,26 +1093,8 @@ export default function SheetPreview({
         setLiveDragOffset({ upIdx: draggingTarget.upIdx, x: clampedX, y: clampedY });
         onUpOffsetChange?.(draggingTarget.upIdx, clampedX, clampedY);
 
-        // Check if dragging up overlaps another up's slot for position swap
-        const curCenterX = targetAbsX + draggingTarget.cellW / 2;
-        const curCenterY = targetAbsY + draggingTarget.cellH / 2;
-        let swapCandidate = null;
-
-        for (const cell of boxLayout.cells) {
-          if (cell.idx === draggingTarget.upIdx) continue;
-          const baseBX = cell.x - (cell.upOffsetX || 0);
-          const baseBY = cell.y - (cell.upOffsetY || 0);
-          if (
-            curCenterX >= baseBX &&
-            curCenterX <= baseBX + cell.w &&
-            curCenterY >= baseBY &&
-            curCenterY <= baseBY + cell.h
-          ) {
-            swapCandidate = cell.idx;
-            break;
-          }
-        }
-        setHoverSwapTarget(swapCandidate);
+        // Direct freeform positioning without accidental slot swapping
+        setHoverSwapTarget(null);
       } else if (draggingTarget.type === 'LAYOUT') {
         const newX = Math.round((draggingTarget.initialX + dx) * 10) / 10;
         const newY = Math.round((draggingTarget.initialY + dy) * 10) / 10;
@@ -1075,17 +1163,35 @@ export default function SheetPreview({
           ) : partMode === 'BOX' ? (
             <span className="flex items-center gap-1.5 flex-wrap">
               <Package className="w-3.5 h-3.5 text-emerald-400" />
-              <strong className="text-emerald-300">
-                Box Packaging {totalSignatures > 1 ? `(Sheet ${(parseInt(sheetIndex, 10) || 0) + 1} of ${totalSignatures})` : ''} ({boxLayout.c}×{boxLayout.r} = {boxLayout.c * boxLayout.r}-Up)
-              </strong>
-              <span className="text-slate-500">•</span>
-              <span className="text-cyan-400 font-semibold bg-cyan-950/60 px-1.5 py-0.5 rounded border border-cyan-800/60">
-                Sheet: {sw} × {sh} mm ({Number(sw / 25.4).toFixed(2)}" × {Number(sh / 25.4).toFixed(2)}")
-              </span>
-              <span className="text-slate-500">•</span>
-              <span className="text-emerald-400 font-semibold">
-                Flat Box: {parseFloat(boxParams?.flatWidth) || boxLayout.cellW} × {parseFloat(boxParams?.flatHeight) || boxLayout.cellH} mm ({Number((parseFloat(boxParams?.flatWidth) || boxLayout.cellW) / 25.4).toFixed(2)}" × {Number((parseFloat(boxParams?.flatHeight) || boxLayout.cellH) / 25.4).toFixed(2)}")
-              </span>
+              {(boxParams?.isGangJob || boxParams?.multiPageGang || multiPageGang) ? (
+                <>
+                  <strong className="text-cyan-300 font-bold">
+                    ⚡ Multi-File Gang ({boxLayout.cells.filter(c => !c.isSlotEmpty).length} Artworks Placed • {boxLayout.c}×{boxLayout.r} Grid)
+                  </strong>
+                  <span className="text-slate-500">•</span>
+                  <span className="text-cyan-400 font-semibold bg-cyan-950/60 px-1.5 py-0.5 rounded border border-cyan-800/60">
+                    Sheet: {sw} × {sh} mm ({Number(sw / 25.4).toFixed(2)}" × {Number(sh / 25.4).toFixed(2)}")
+                  </span>
+                  <span className="text-slate-500">•</span>
+                  <span className="text-emerald-400 font-semibold">
+                    Layout: {boxLayout.layoutW_mm.toFixed(1)} × {boxLayout.layoutH_mm.toFixed(1)} mm ({Number(boxLayout.layoutW_mm / 25.4).toFixed(2)}" × {Number(boxLayout.layoutH_mm / 25.4).toFixed(2)}")
+                  </span>
+                </>
+              ) : (
+                <>
+                  <strong className="text-emerald-300">
+                    Box Packaging {totalSignatures > 1 ? `(Sheet ${(parseInt(sheetIndex, 10) || 0) + 1} of ${totalSignatures})` : ''} ({boxLayout.c}×{boxLayout.r} = {boxLayout.c * boxLayout.r}-Up)
+                  </strong>
+                  <span className="text-slate-500">•</span>
+                  <span className="text-cyan-400 font-semibold bg-cyan-950/60 px-1.5 py-0.5 rounded border border-cyan-800/60">
+                    Sheet: {sw} × {sh} mm ({Number(sw / 25.4).toFixed(2)}" × {Number(sh / 25.4).toFixed(2)}")
+                  </span>
+                  <span className="text-slate-500">•</span>
+                  <span className="text-emerald-400 font-semibold">
+                    Flat Box: {parseFloat(boxParams?.flatWidth) || boxLayout.cellW} × {parseFloat(boxParams?.flatHeight) || boxLayout.cellH} mm ({Number((parseFloat(boxParams?.flatWidth) || boxLayout.cellW) / 25.4).toFixed(2)}" × {Number((parseFloat(boxParams?.flatHeight) || boxLayout.cellH) / 25.4).toFixed(2)}")
+                  </span>
+                </>
+              )}
             </span>
           ) : (
             <span className="flex items-center gap-1.5 flex-wrap">
@@ -1168,6 +1274,19 @@ export default function SheetPreview({
             >
               <Move className="w-3 h-3" />
               <span>{isDragRepositionMode ? '✋ DRAGGING ACTIVE' : '✋ DRAG TO POSITION'}</span>
+            </button>
+          )}
+
+          {/* Fit Sheet to Placed Objects Button */}
+          {partMode === 'BOX' && onFitSheetToObjects && (
+            <button
+              type="button"
+              onClick={onFitSheetToObjects}
+              className="px-2.5 py-1 text-[10px] font-mono font-bold rounded-lg border border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 transition-all flex items-center gap-1.5 cursor-pointer shadow-sm shadow-emerald-500/10"
+              title="Automatically resize press sheet to fit all placed objects"
+            >
+              <Maximize2 className="w-3 h-3 text-emerald-400" />
+              <span>FIT SHEET TO OBJECTS</span>
             </button>
           )}
 
@@ -1261,7 +1380,7 @@ export default function SheetPreview({
         )}
         <svg
           ref={svgRef}
-          viewBox={`0 0 ${vbW} ${vbH}`}
+          viewBox={`${vbMinX} ${vbMinY} ${vbW} ${vbH}`}
           className={`w-full h-auto ${draggingTarget ? (draggingTarget.type === 'UP' ? 'cursor-grabbing' : 'cursor-move') : ''}`}
           style={{ maxHeight: '540px' }}
           xmlns="http://www.w3.org/2000/svg"
@@ -2018,8 +2137,8 @@ export default function SheetPreview({
 
                         {/* PDF Artwork Image (Cropped to exact dieline boundary & rotated for interlocking) */}
                         {hasArtwork && (() => {
-                          const srcW = pageViewports?.[cell.page - 1]?.widthMM || pageViewports?.[0]?.widthMM || cell.w;
-                          const srcH = pageViewports?.[cell.page - 1]?.heightMM || pageViewports?.[0]?.heightMM || cell.h;
+                          const srcW = cell.rawW || pageViewports?.[cell.page - 1]?.widthMM || pageViewports?.[0]?.widthMM || cell.w;
+                          const srcH = cell.rawH || pageViewports?.[cell.page - 1]?.heightMM || pageViewports?.[0]?.heightMM || cell.h;
                           const cropL = parseFloat(boxParams?.cropLeftMM ?? boxParams?.trimLeftMM) || 0;
                           const cropT = parseFloat(boxParams?.cropTopMM ?? boxParams?.trimTopMM) || 0;
                           const cropR = parseFloat(boxParams?.cropRightMM ?? boxParams?.trimRightMM) || 0;
@@ -2081,6 +2200,34 @@ export default function SheetPreview({
                           />
                         )}
                       </>
+                    )}
+
+                    {/* Live Dragging Coordinate Tooltip */}
+                    {isCellDragging && (
+                      <g transform={`translate(${pad + cell.x + cell.w / 2}, ${pad + cell.y - 7})`} pointerEvents="none">
+                        <rect
+                          x="-36"
+                          y="-6"
+                          width="72"
+                          height="12"
+                          rx="3"
+                          fill="#0F172A"
+                          fillOpacity="0.95"
+                          stroke="#F59E0B"
+                          strokeWidth="1"
+                        />
+                        <text
+                          x="0"
+                          y="2.5"
+                          textAnchor="middle"
+                          fontSize="4"
+                          fontFamily="monospace"
+                          fontWeight="bold"
+                          fill="#FBBF24"
+                        >
+                          X: {cell.x.toFixed(1)} Y: {cell.y.toFixed(1)} mm
+                        </text>
+                      </g>
                     )}
 
                     {/* Up Indicator Floating Tag */}
