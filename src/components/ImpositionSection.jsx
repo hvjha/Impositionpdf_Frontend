@@ -40,6 +40,7 @@ import {
 } from 'lucide-react';
 import { imposePdfJob, getSourcePdfUrl, getOutputPdfUrl, detectArtworkMargins } from '../services/api';
 import usePdfThumbnails from '../hooks/usePdfThumbnails';
+import { computeExactShapeInterlock } from '../utils/interlockOptimizer';
 import SheetPreview from './SheetPreview';
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -138,6 +139,128 @@ export function findMinimumSheetSize(reqW, reqH, preferredOrientation = 'PORTRAI
     area: customW * customH,
     marginW: 0,
     marginH: 0,
+    isCustom: true
+  };
+}
+
+/**
+ * Evaluates all Offset Packaging sheet presets, sheet orientations (Portrait/Landscape),
+ * carton rotations (0° vs 90°), and N-up grid layouts (cols × rows) to automatically find
+ * the highest paper-efficiency imposition with zero overflow for any newly uploaded carton.
+ */
+export function findBestBoxImposition(effW, effH, gapMM = 3.0, marginMM = 6.35) {
+  const safeW = Math.max(10, parseFloat(effW) || 298);
+  const safeH = Math.max(10, parseFloat(effH) || 234);
+  const candidates = [];
+
+  for (const preset of SHEET_PRESETS) {
+    if (!preset.width || !preset.height || preset.tech === 'DIGITAL') continue;
+
+    const sheetOrients = [
+      { w: Math.min(preset.width, preset.height), h: Math.max(preset.width, preset.height), orientation: 'PORTRAIT' },
+      { w: Math.max(preset.width, preset.height), h: Math.min(preset.width, preset.height), orientation: 'LANDSCAPE' }
+    ];
+
+    for (const so of sheetOrients) {
+      const pw = so.w - marginMM * 2;
+      const ph = so.h - marginMM * 2;
+      if (pw <= 0 || ph <= 0) continue;
+
+      for (const rot of [0, 90]) {
+        const boxW = rot === 90 ? safeH : safeW;
+        const boxH = rot === 90 ? safeW : safeH;
+
+        const maxCols = Math.floor((pw + gapMM + 0.2) / (boxW + gapMM));
+        const maxRows = Math.floor((ph + gapMM + 0.2) / (boxH + gapMM));
+        if (maxCols < 1 || maxRows < 1) continue;
+
+        const cols = Math.min(6, maxCols);
+        const rows = Math.min(6, maxRows);
+        const ups = cols * rows;
+        const sheetArea = so.w * so.h;
+        const usedArea = ups * safeW * safeH;
+        const efficiency = usedArea / sheetArea;
+
+        candidates.push({
+          name: preset.name,
+          label: preset.label,
+          width: so.w,
+          height: so.h,
+          orientation: so.orientation,
+          pageRotation: rot,
+          cols,
+          rows,
+          ups,
+          efficiency,
+          efficiencyPct: Math.round(efficiency * 1000) / 10,
+          sheetArea,
+          isCustom: false
+        });
+      }
+    }
+  }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => {
+      // Prefer multi-up (>= 2 ups) over 1-up
+      const aMulti = a.ups >= 2 ? 1 : 0;
+      const bMulti = b.ups >= 2 ? 1 : 0;
+      if (aMulti !== bMulti) return bMulti - aMulti;
+
+      // Primary: highest paper efficiency (least trim waste)
+      if (Math.abs(b.efficiency - a.efficiency) > 0.015) {
+        return b.efficiency - a.efficiency;
+      }
+      // Tie-breaker: prefer 4-up or more, then 0° rotation, then smaller sheet
+      if (a.ups !== b.ups && (a.ups >= 4 || b.ups >= 4)) {
+        return b.ups - a.ups;
+      }
+      if (a.pageRotation !== b.pageRotation) {
+        return a.pageRotation - b.pageRotation;
+      }
+      return a.sheetArea - b.sheetArea;
+    });
+    const best = candidates[0];
+    const boxW = best.pageRotation === 90 ? safeH : safeW;
+    const boxH = best.pageRotation === 90 ? safeW : safeH;
+    const layoutW = best.cols * boxW + (best.cols - 1) * gapMM;
+    const layoutH = best.rows * boxH + (best.rows - 1) * gapMM;
+    const exactW = Math.round((layoutW + marginMM * 2) * 10) / 10;
+    const exactH = Math.round((layoutH + marginMM * 2) * 10) / 10;
+    const exactArea = exactW * exactH;
+    const exactEff = (best.ups * safeW * safeH) / exactArea;
+    return {
+      ...best,
+      name: 'CUSTOM',
+      label: `Best-Fit (${exactW} × ${exactH} mm)`,
+      width: exactW,
+      height: exactH,
+      orientation: exactW >= exactH ? 'LANDSCAPE' : 'PORTRAIT',
+      efficiency: exactEff,
+      efficiencyPct: Math.round(exactEff * 1000) / 10,
+      sheetArea: exactArea,
+      isCustom: true
+    };
+  }
+
+  // Fallback: Tight custom sheet around 2x2 (or 2x1 if very large)
+  const cols = 2;
+  const rows = safeH > 450 ? 1 : 2;
+  const fitW = Math.ceil(cols * safeW + (cols - 1) * gapMM + marginMM * 2);
+  const fitH = Math.ceil(rows * safeH + (rows - 1) * gapMM + marginMM * 2);
+  return {
+    name: 'CUSTOM',
+    label: `Custom (${fitW} × ${fitH} mm)`,
+    width: fitW,
+    height: fitH,
+    orientation: fitW >= fitH ? 'LANDSCAPE' : 'PORTRAIT',
+    pageRotation: 0,
+    cols,
+    rows,
+    ups: cols * rows,
+    efficiency: (cols * rows * safeW * safeH) / (fitW * fitH),
+    efficiencyPct: Math.round(((cols * rows * safeW * safeH) / (fitW * fitH)) * 1000) / 10,
+    sheetArea: fitW * fitH,
     isCustom: true
   };
 }
@@ -369,6 +492,7 @@ export default function ImpositionSection({
   const [trimLinked, setTrimLinked] = useState(false); // Link top & bottom
   const [detectingMargins, setDetectingMargins] = useState(false);
   const [marginDetectionResult, setMarginDetectionResult] = useState(null);
+  const autoOptimizedJobRef = useRef(null);
 
   // ─── Sheet Dimensions (Raw Stock Paper) ─────────────────────────────────
   const [sheetPreset, setSheetPreset] = useState(initialSheetConfig?.name || '20×28"');
@@ -379,8 +503,8 @@ export default function ImpositionSection({
   // ─── Book Dimensions (Finished Trim Size) ───────────────────────────────
   const sourcePdfPageWidthMM = useMemo(() => {
     const pt = analysisData?.pages?.[0]?.source?.widthPt ||
-               analysisData?.pages?.[0]?.boxes?.media?.width ||
-               analysisData?.firstPage?.width;
+      analysisData?.pages?.[0]?.boxes?.media?.width ||
+      analysisData?.firstPage?.width;
     if (pt) {
       return Math.round((pt * 25.4 / 72) * 10) / 10;
     }
@@ -389,8 +513,8 @@ export default function ImpositionSection({
 
   const sourcePdfPageHeightMM = useMemo(() => {
     const pt = analysisData?.pages?.[0]?.source?.heightPt ||
-               analysisData?.pages?.[0]?.boxes?.media?.height ||
-               analysisData?.firstPage?.height;
+      analysisData?.pages?.[0]?.boxes?.media?.height ||
+      analysisData?.firstPage?.height;
     if (pt) {
       return Math.round((pt * 25.4 / 72) * 10) / 10;
     }
@@ -540,12 +664,8 @@ export default function ImpositionSection({
 
       setBoxGutterX(isInch ? 0.118 : 3.0);
       if (interlockMode === 'INTERLOCKING') {
-        const rawTuck = parseFloat(tuckFlapHeight) || (isInch ? 1.5 : 35);
-        const tuckMM = isInch ? rawTuck * 25.4 : (rawTuck < 5 ? rawTuck * 25.4 : rawTuck);
-        const nestY_MM = -Math.max(0, tuckMM - 3.0);
-        const nestY = isInch ? Math.round((nestY_MM / 25.4) * 100) / 100 : Math.round(nestY_MM * 10) / 10;
-        setBoxGutterY(nestY);
-        setBoxGuttersLinked(false);
+        setBoxGutterY(isInch ? 0.118 : 3.0);
+        setBoxGuttersLinked(true);
       } else {
         setBoxGutterY(isInch ? 0.118 : 3.0);
       }
@@ -555,8 +675,39 @@ export default function ImpositionSection({
       setMarginBottom(6.35);
       setMarginLeft(6.35);
       setMarginRight(6.35);
+
+      // Auto-select the best sheet, rotation (0°/90°), and N-up grid once per newly loaded file
+      const activeKey = jobId || `${sourcePdfPageWidthMM}x${sourcePdfPageHeightMM}`;
+      if (autoOptimizedJobRef.current !== activeKey) {
+        autoOptimizedJobRef.current = activeKey;
+        const tLeftMM = target.leftMM || 0;
+        const tRightMM = target.rightMM || 0;
+        const tBottomMM = target.bottomMM || 0;
+        const tTopMM = (trimHeader && detectedArtBox.dielineOnly)
+          ? (detectedArtBox.dielineOnly.topMM || 0)
+          : trimHeader
+            ? ((target.topMM || 0) + ((parseFloat(headerTrimHeight) || (isInch ? 0.75 : 20.0)) * (isInch ? 25.4 : 1)))
+            : (target.topMM || 0);
+        const effW = Math.max(10, sourcePdfPageWidthMM - tLeftMM - tRightMM);
+        const effH = Math.max(10, sourcePdfPageHeightMM - tTopMM - tBottomMM);
+        const best = findBestBoxImposition(effW, effH, 3.0, 6.35);
+        if (best) {
+          setBoxCols(best.cols);
+          setBoxRows(best.rows);
+          setPageRotation(best.pageRotation);
+          setSheetPreset(best.name);
+          setSheetWidth(best.width);
+          setSheetHeight(best.height);
+          setSheetOrientation(best.orientation);
+          setCustomSheet(best.isCustom);
+          setMarginDetectionResult({
+            success: true,
+            msg: `✨ Auto-Best Imposition: ${best.cols}×${best.rows} (${best.ups}-Up) on ${best.name} (${best.orientation}${best.pageRotation ? `, Carton ${best.pageRotation}°` : ''}) • ${best.efficiencyPct}% Paper Efficiency`
+          });
+        }
+      }
     }
-  }, [partMode, detectedArtBox, packagingUnit, trimHeader, interlockMode, tuckFlapHeight]);
+  }, [partMode, detectedArtBox, packagingUnit, trimHeader, jobId, sourcePdfPageWidthMM, sourcePdfPageHeightMM]);
 
   // Fallback to fetch detected margins from backend if analysisData did not include vector content bounding box
   useEffect(() => {
@@ -582,12 +733,8 @@ export default function ImpositionSection({
 
           setBoxGutterX(isInch ? 0.118 : 3.0);
           if (interlockMode === 'INTERLOCKING') {
-            const rawTuck = parseFloat(tuckFlapHeight) || (isInch ? 1.5 : 35);
-            const tuckMM = isInch ? rawTuck * 25.4 : (rawTuck < 5 ? rawTuck * 25.4 : rawTuck);
-            const nestY_MM = -Math.max(0, tuckMM - 3.0);
-            const nestY = isInch ? Math.round((nestY_MM / 25.4) * 100) / 100 : Math.round(nestY_MM * 10) / 10;
-            setBoxGutterY(nestY);
-            setBoxGuttersLinked(false);
+            setBoxGutterY(isInch ? 0.118 : 3.0);
+            setBoxGuttersLinked(true);
           } else {
             setBoxGutterY(isInch ? 0.118 : 3.0);
           }
@@ -598,9 +745,9 @@ export default function ImpositionSection({
           setMarginLeft(6.35);
           setMarginRight(6.35);
         }
-      }).catch(() => {});
+      }).catch(() => { });
     }
-  }, [partMode, detectedArtBox, jobId, packagingUnit, trimHeader, interlockMode, tuckFlapHeight]);
+  }, [partMode, detectedArtBox, jobId, packagingUnit, trimHeader]);
 
   const [bookWidth, setBookWidth] = useState(148);
   const [bookHeight, setBookHeight] = useState(210);
@@ -808,17 +955,16 @@ export default function ImpositionSection({
 
   // ─── Prepress Calculations ──────────────────────────────────────────────
   const isBoxJob = partMode === 'BOX';
+  const sourcePdfPageCount = parseInt(analysisData?.pageCount || activeDocument?.pageCount || activeJob?.pageCount || totalPages, 10) || 1;
   const isGang = Boolean(
     initialSheetConfig?.isGangJob ||
-    initialSheetConfig?.multiPageGang ||
     initialSheetConfig?.gangPlacements ||
     activeJob?.productionConfig?.isGangJob ||
     (activeJob?.productionConfig?.gangFiles?.length > 1) ||
     (activeJob?.gangFiles?.length > 1) ||
     (activeJob?.fileName?.includes('gang_combo') || activeJob?.name?.includes('gang_combo')) ||
-    multiPageGang
+    (multiPageGang && sourcePdfPageCount > 1)
   );
-  const sourcePdfPageCount = parseInt(analysisData?.pageCount || activeDocument?.pageCount || activeJob?.pageCount || totalPages, 10) || 1;
   const gangFileCount = (activeJob?.productionConfig?.gangFiles?.length) ||
     (activeJob?.gangFiles?.length) ||
     (initialSheetConfig?.multiFiles?.length) ||
@@ -834,8 +980,8 @@ export default function ImpositionSection({
     ? 1
     : isBoxJob
       ? (isMultiPageGangActive
-          ? Math.max(1, Math.ceil(sourcePdfPageCount / boxPagesPerSheet))
-          : Math.max(1, sourcePdfPageCount))
+        ? Math.max(1, Math.ceil(sourcePdfPageCount / boxPagesPerSheet))
+        : Math.max(1, sourcePdfPageCount))
       : Math.max(1, Math.ceil(totalBookPages / layoutPages));
   const totalCapacity = isBoxJob
     ? totalSignatures * boxPagesPerSheet
@@ -1544,9 +1690,25 @@ export default function ImpositionSection({
     const effWDisp = isInch ? `${(effW / 25.4).toFixed(2)}"` : `${effW} mm`;
     const effHDisp = isInch ? `${(effH / 25.4).toFixed(2)}"` : `${effH} mm`;
 
+    const best = findBestBoxImposition(effW, effH, 0, qMargin);
+    if (best) {
+      setBoxCols(best.cols);
+      setBoxRows(best.rows);
+      setPageRotation(best.pageRotation);
+      setSheetPreset(best.name);
+      setSheetWidth(best.width);
+      setSheetHeight(best.height);
+      setSheetOrientation(best.orientation);
+      setCustomSheet(best.isCustom);
+      setUpOffsets({});
+      setUpRotations({});
+    }
+
     setMarginDetectionResult({
       success: true,
-      msg: `✨ Zero Gap Butt-Cut Applied! 1-Up content footprint: ${effWDisp} × ${effHDisp}. Set zero box gap & 0.25" sheet margins all around.`
+      msg: best
+        ? `✨ Zero Gap Best-Fit: ${best.cols}×${best.rows} (${best.ups}-Up) on ${best.width} × ${best.height} mm (${best.orientation}${best.pageRotation ? `, Carton ${best.pageRotation}°` : ''}) • ${best.efficiencyPct}% Paper Efficiency`
+        : `✨ Zero Gap Butt-Cut Applied! 1-Up content footprint: ${effWDisp} × ${effHDisp}. Set zero box gap & 0.25" sheet margins all around.`
     });
     setDetectingMargins(false);
   };
@@ -1637,27 +1799,26 @@ export default function ImpositionSection({
     const effWDisp = isInch ? `${(effW / 25.4).toFixed(2)}"` : `${effW} mm`;
     const effHDisp = isInch ? `${(effH / 25.4).toFixed(2)}"` : `${effH} mm`;
 
-    // Ensure sheet accommodates the 4-up 3mm layout
-    const c = Math.max(1, parseInt(boxCols, 10) || 2);
-    const r = Math.max(1, parseInt(boxRows, 10) || 2);
-    const reqW = c * effW + (c - 1) * 3.0 + qMargin * 2;
-    const reqH = r * effH + (r - 1) * 3.0 + qMargin * 2;
-    const curW = parseFloat(sheetWidth) || 0;
-    const curH = parseFloat(sheetHeight) || 0;
-    if (curW < reqW - 1 || curH < reqH - 1) {
-      const best = findMinimumSheetSize(reqW, reqH, sheetOrientation);
-      if (best) {
-        setSheetPreset(best.name);
-        setSheetWidth(best.width);
-        setSheetHeight(best.height);
-        setSheetOrientation(best.orientation);
-        setCustomSheet(best.isCustom);
-      }
+    // Automatically find the best grid (cols × rows), carton rotation (0°/90°), and press sheet
+    const best = findBestBoxImposition(effW, effH, 3.0, qMargin);
+    if (best) {
+      setBoxCols(best.cols);
+      setBoxRows(best.rows);
+      setPageRotation(best.pageRotation);
+      setSheetPreset(best.name);
+      setSheetWidth(best.width);
+      setSheetHeight(best.height);
+      setSheetOrientation(best.orientation);
+      setCustomSheet(best.isCustom);
+      setUpOffsets({});
+      setUpRotations({});
     }
 
     setMarginDetectionResult({
       success: true,
-      msg: `✨ Strict 3.0 mm Die Gap Applied! 1-Up content footprint: ${effWDisp} × ${effHDisp}. Exact 3.0 mm knife clearance between all cartons uniformly in X & Y.`
+      msg: best
+        ? `✨ Tight Fit (3.0 mm) + Best Imposition: ${best.cols}×${best.rows} (${best.ups}-Up) on ${best.name} (${best.orientation}${best.pageRotation ? `, Carton ${best.pageRotation}°` : ''}) • ${best.efficiencyPct}% Paper Efficiency`
+        : `✨ Strict 3.0 mm Die Gap Applied! 1-Up content footprint: ${effWDisp} × ${effHDisp}.`
     });
     setDetectingMargins(false);
   };
@@ -1719,25 +1880,14 @@ export default function ImpositionSection({
     setTrimTop(trimmedTop);
     setTrimBottom(trimmedBot);
 
-    // Calculate strict 3.0 mm (0.118") flap nesting
-    const rawTuck = parseFloat(tuckFlapHeight) || (isInch ? 1.5 : 35);
-    const tuckMM = isInch ? rawTuck * 25.4 : (rawTuck < 5 ? rawTuck * 25.4 : rawTuck);
-    const clearanceMM = 3.0; // exact 3.0 mm die clearance
-    const nestY_MM = -Math.max(0, tuckMM - clearanceMM);
-    const nestY = isInch ? Math.round((nestY_MM / 25.4) * 100) / 100 : Math.round(nestY_MM * 10) / 10;
-    const g3 = isInch ? 0.118 : 3.0;
-
-    setBoxGutterX(g3);
-    setBoxGutterY(nestY);
-    setBoxGuttersLinked(false);
+    // Zero gap (0.00 mm) horizontal & tight 0.00 mm shape-nested vertical interlock when user clicks Interlock
+    setBoxGutterX(0);
+    setBoxGutterY(0);
+    setBoxGuttersLinked(true);
 
     // Set INTERLOCKING mode (alternating 180° rows)
     setInterlockMode('INTERLOCKING');
-
-    // Calculate panel shift for tuck-in cartons (so tuck flap fits into opposing valley)
-    const panelW = parseFloat(boxWidth) || 0;
-    const shiftXVal = panelW > 0 ? panelW : 0;
-    setInterlockShiftX(shiftXVal);
+    setInterlockShiftX(0);
     setInterlockShiftY(0);
     setLayoutShiftX(0);
     setLayoutShiftY(0);
@@ -1749,32 +1899,89 @@ export default function ImpositionSection({
     setMarginLeft(qMargin);
     setMarginRight(qMargin);
 
-    const effW = Math.max(1, Math.round((sourcePdfPageWidthMM - (trimmedLeft + trimmedRight) * (isInch ? 25.4 : 1)) * 10) / 10);
-    const effH = Math.max(1, Math.round((sourcePdfPageHeightMM - (trimmedTop + trimmedBot) * (isInch ? 25.4 : 1)) * 10) / 10);
-    const effWDisp = isInch ? `${(effW / 25.4).toFixed(2)}"` : `${effW} mm`;
-    const effHDisp = isInch ? `${(effH / 25.4).toFixed(2)}"` : `${effH} mm`;
+    const tLeftMM = trimmedLeft * (isInch ? 25.4 : 1);
+    const tRightMM = trimmedRight * (isInch ? 25.4 : 1);
+    const tTopMM = trimmedTop * (isInch ? 25.4 : 1);
+    const tBotMM = trimmedBot * (isInch ? 25.4 : 1);
+    const effW = Math.max(1, Math.round((sourcePdfPageWidthMM - (tLeftMM + tRightMM)) * 10) / 10);
+    const effH = Math.max(1, Math.round((sourcePdfPageHeightMM - (tTopMM + tBotMM)) * 10) / 10);
 
-    // Ensure sheet accommodates the nested layout
-    const c = Math.max(1, parseInt(boxCols, 10) || 2);
-    const r = Math.max(1, parseInt(boxRows, 10) || 2);
-    const reqW = c * effW + (c - 1) * 3.0 + qMargin * 2;
-    const reqH = r * effH + (r - 1) * nestY_MM + qMargin * 2;
-    const curW = parseFloat(sheetWidth) || 0;
-    const curH = parseFloat(sheetHeight) || 0;
-    if (curW < reqW - 1 || curH < reqH - 1) {
-      const best = findMinimumSheetSize(reqW, reqH, sheetOrientation);
-      if (best) {
-        setSheetPreset(best.name);
-        setSheetWidth(best.width);
-        setSheetHeight(best.height);
-        setSheetOrientation(best.orientation);
-        setCustomSheet(best.isCustom);
+    // Preserve user's active N-Up grid (e.g. 2x2 = 4-Up stays 4-Up!) and current rotation
+    const cols = Math.max(1, parseInt(boxCols, 10) || 2);
+    const rows = Math.max(2, parseInt(boxRows, 10) || 2);
+    const bestRot = parseInt(pageRotation, 10) || 0;
+
+    // Compute exact 2D silhouette-nesting interlock from actual rendered PDF pixels (3.0 mm safety clearance to prevent overlap)
+    let nestY_MM = 3.0;
+    let shiftX_MM = 0;
+    let savedMM = 0;
+    let finalEffW = effW;
+    let finalEffH = effH;
+    try {
+      const shapeRes = await computeExactShapeInterlock({
+        pdfSource,
+        thumbnailDataUrl: thumbnails?.[0] || null,
+        sourceWidthMM: sourcePdfPageWidthMM,
+        sourceHeightMM: sourcePdfPageHeightMM,
+        trimMM: { left: tLeftMM, top: tTopMM, right: tRightMM, bottom: tBotMM },
+        pageRotation: bestRot,
+        gapMM: 3.0
+      });
+      if (shapeRes) {
+        nestY_MM = shapeRes.gutterY_MM;
+        shiftX_MM = shapeRes.shiftX_MM;
+        savedMM = shapeRes.savedPerRowMM;
+        if (shapeRes.extraTrim && bestRot === 0) {
+          const exL = shapeRes.extraTrim.leftMM || 0;
+          const exR = shapeRes.extraTrim.rightMM || 0;
+          const exT = shapeRes.extraTrim.topMM || 0;
+          const exB = shapeRes.extraTrim.bottomMM || 0;
+          if (exL > 1 || exR > 1 || exT > 1 || exB > 1) {
+            setTrimLeft(Math.round((tLeftMM + exL) * factor * roundFactor) / roundFactor);
+            setTrimRight(Math.round((tRightMM + exR) * factor * roundFactor) / roundFactor);
+            setTrimTop(Math.round((tTopMM + exT) * factor * roundFactor) / roundFactor);
+            setTrimBottom(Math.round((tBotMM + exB) * factor * roundFactor) / roundFactor);
+            finalEffW = Math.max(10, Math.round((effW - exL - exR) * 10) / 10);
+            finalEffH = Math.max(10, Math.round((effH - exT - exB) * 10) / 10);
+          }
+        }
       }
+    } catch (err) {
+      console.warn('[INTERLOCK] Shape interlock fallback to 0mm:', err);
     }
+
+    const nestYUnit = isInch ? Math.round((nestY_MM / 25.4) * 1000) / 1000 : Math.round(nestY_MM * 10) / 10;
+    const shiftXUnit = isInch ? Math.round((shiftX_MM / 25.4) * 1000) / 1000 : Math.round(shiftX_MM * 10) / 10;
+
+    const g3 = isInch ? 0.118 : 3.0;
+    setBoxGutterX(g3);
+    setBoxGutterY(nestYUnit);
+    setBoxGuttersLinked(false);
+    setInterlockShiftX(shiftXUnit);
+    setInterlockShiftY(0);
+
+    // Size final sheet tightly around the interlocked layout (zero leftover white space)
+    const boxW = bestRot === 90 ? finalEffH : finalEffW;
+    const boxH = bestRot === 90 ? finalEffW : finalEffH;
+    const layoutW = cols * boxW + (cols - 1) * 3.0 + (rows > 1 ? Math.abs(shiftX_MM) : 0);
+    const layoutH = rows * boxH + (rows - 1) * nestY_MM;
+    const fitW = Math.round((layoutW + qMargin * 2) * 10) / 10;
+    const fitH = Math.round((layoutH + qMargin * 2) * 10) / 10;
+
+    setBoxCols(cols);
+    setBoxRows(rows);
+    setPageRotation(bestRot);
+    setSheetPreset('CUSTOM');
+    setSheetWidth(fitW);
+    setSheetHeight(fitH);
+    setSheetOrientation(fitW >= fitH ? 'LANDSCAPE' : 'PORTRAIT');
+    setCustomSheet(true);
+    setUpOffsets({});
+    setUpRotations({});
 
     setMarginDetectionResult({
       success: true,
-      msg: `✨ 180° CAD Interlock Applied! 1-Up content footprint: ${effWDisp} × ${effHDisp}. Alternating rows rotated 180° & nested with exact 3.0 mm die clearance.`
+      msg: `✨ ${shiftX_MM === 0 ? 'Direct 180° Interlock (No Shift)' : `Shuffled 180° Interlock (Shift X: ${shiftX_MM} mm)`} • Zero Gap: ${cols}×${rows} (${cols * rows}-Up) on ${fitW} × ${fitH} mm${savedMM > 0 ? ` • Saved ${savedMM} mm/row` : ''}`
     });
     setDetectingMargins(false);
   };
@@ -1953,15 +2160,15 @@ export default function ImpositionSection({
     const tBottomMM = isGangJobActive ? 0 : (parseFloat(trimBottom) || 0) * trimFactor;
     const tLeftMM = isGangJobActive ? 0 : (parseFloat(trimLeft) || 0) * trimFactor;
     const tRightMM = isGangJobActive ? 0 : (parseFloat(trimRight) || 0) * trimFactor;
-    const gxMM = isBoxMode 
-      ? (isInchPackaging 
-          ? ((parseFloat(boxGutterX) != null && !isNaN(parseFloat(boxGutterX))) ? parseFloat(boxGutterX) * 25.4 : 0) 
-          : ((parseFloat(boxGutterX) != null && !isNaN(parseFloat(boxGutterX))) ? parseFloat(boxGutterX) : 0)) 
+    const gxMM = isBoxMode
+      ? (isInchPackaging
+        ? ((parseFloat(boxGutterX) != null && !isNaN(parseFloat(boxGutterX))) ? parseFloat(boxGutterX) * 25.4 : 0)
+        : ((parseFloat(boxGutterX) != null && !isNaN(parseFloat(boxGutterX))) ? parseFloat(boxGutterX) : 0))
       : parseFloat(gutterX || 0);
-    const gyMM = isBoxMode 
-      ? (isInchPackaging 
-          ? ((parseFloat(boxGutterY) != null && !isNaN(parseFloat(boxGutterY))) ? parseFloat(boxGutterY) * 25.4 : 0) 
-          : ((parseFloat(boxGutterY) != null && !isNaN(parseFloat(boxGutterY))) ? parseFloat(boxGutterY) : 0)) 
+    const gyMM = isBoxMode
+      ? (isInchPackaging
+        ? ((parseFloat(boxGutterY) != null && !isNaN(parseFloat(boxGutterY))) ? parseFloat(boxGutterY) * 25.4 : 0)
+        : ((parseFloat(boxGutterY) != null && !isNaN(parseFloat(boxGutterY))) ? parseFloat(boxGutterY) : 0))
       : parseFloat(gutterY || 0);
 
     const config = {
@@ -2189,8 +2396,8 @@ export default function ImpositionSection({
             type="button"
             onClick={() => { setPartMode('TEXT'); setSignatureIndex(0); setDielineOverlay(false); }}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${partMode === 'TEXT'
-                ? 'bg-gradient-to-r from-cyan-600 to-blue-600 text-white shadow-md shadow-cyan-500/20'
-                : 'text-slate-400 hover:text-slate-200'
+              ? 'bg-gradient-to-r from-cyan-600 to-blue-600 text-white shadow-md shadow-cyan-500/20'
+              : 'text-slate-400 hover:text-slate-200'
               }`}
           >
             <BookOpen className="w-3.5 h-3.5" />
@@ -2200,8 +2407,8 @@ export default function ImpositionSection({
             type="button"
             onClick={() => { setPartMode('COVER'); setSignatureIndex(0); setDielineOverlay(false); }}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${partMode === 'COVER'
-                ? 'bg-gradient-to-r from-amber-600 to-orange-600 text-white shadow-md shadow-amber-500/20'
-                : 'text-slate-400 hover:text-slate-200'
+              ? 'bg-gradient-to-r from-amber-600 to-orange-600 text-white shadow-md shadow-amber-500/20'
+              : 'text-slate-400 hover:text-slate-200'
               }`}
           >
             <Bookmark className="w-3.5 h-3.5" />
@@ -2234,8 +2441,8 @@ export default function ImpositionSection({
               setDigitalBarcode(false);
             }}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${partMode === 'BOX'
-                ? 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-md shadow-emerald-500/20'
-                : 'text-slate-400 hover:text-slate-200'
+              ? 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-md shadow-emerald-500/20'
+              : 'text-slate-400 hover:text-slate-200'
               }`}
           >
             <Package className="w-3.5 h-3.5" />
@@ -2249,8 +2456,8 @@ export default function ImpositionSection({
             type="button"
             onClick={() => handleSelectPressTechnology('OFFSET')}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-mono transition-all border cursor-pointer ${printTechnology === 'OFFSET'
-                ? 'bg-blue-600 text-white font-bold border-blue-400 shadow-md shadow-blue-500/20'
-                : 'glass-card text-slate-400 hover:text-white border-white/5'
+              ? 'bg-blue-600 text-white font-bold border-blue-400 shadow-md shadow-blue-500/20'
+              : 'glass-card text-slate-400 hover:text-white border-white/5'
               }`}
           >
             <Printer className="w-3.5 h-3.5" />
@@ -2260,8 +2467,8 @@ export default function ImpositionSection({
             type="button"
             onClick={() => handleSelectPressTechnology('DIGITAL')}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-mono transition-all border cursor-pointer ${printTechnology === 'DIGITAL'
-                ? 'bg-cyan-500 text-slate-950 font-bold border-cyan-300 shadow-md shadow-cyan-500/30'
-                : 'glass-card text-slate-400 hover:text-white border-white/5'
+              ? 'bg-cyan-500 text-slate-950 font-bold border-cyan-300 shadow-md shadow-cyan-500/30'
+              : 'glass-card text-slate-400 hover:text-white border-white/5'
               }`}
           >
             <Sparkles className="w-3.5 h-3.5" />
@@ -2304,22 +2511,19 @@ export default function ImpositionSection({
                       }
                       setCustomSheet(false);
                     }}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold flex items-center gap-1.5 transition-all cursor-pointer border ${
-                      isSelected
+                    className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold flex items-center gap-1.5 transition-all cursor-pointer border ${isSelected
                         ? 'bg-cyan-500 text-slate-950 border-cyan-300 shadow-lg shadow-cyan-500/30'
                         : 'bg-[#182338] text-slate-300 border-[#2A3A54] hover:border-cyan-500/50 hover:text-white'
-                    }`}
+                      }`}
                   >
                     <span>{sz.label}</span>
-                    <span className={`text-[10px] px-1.5 py-0.2 rounded font-bold ${
-                      isSelected ? 'bg-slate-950 text-cyan-300' : 'bg-cyan-950 text-cyan-300 border border-cyan-800'
-                    }`}>
+                    <span className={`text-[10px] px-1.5 py-0.2 rounded font-bold ${isSelected ? 'bg-slate-950 text-cyan-300' : 'bg-cyan-950 text-cyan-300 border border-cyan-800'
+                      }`}>
                       {sz.ups}
                     </span>
                     {sz.badge && (
-                      <span className={`text-[9px] px-1 py-0.2 rounded ${
-                        isSelected ? 'bg-amber-400 text-slate-950 font-bold' : 'bg-amber-500/20 text-amber-300'
-                      }`}>
+                      <span className={`text-[9px] px-1 py-0.2 rounded ${isSelected ? 'bg-amber-400 text-slate-950 font-bold' : 'bg-amber-500/20 text-amber-300'
+                        }`}>
                         {sz.badge}
                       </span>
                     )}
@@ -2383,8 +2587,8 @@ export default function ImpositionSection({
                         key={preset.pages}
                         onClick={() => { setSelectedLayout(preset.pages); setSignatureIndex(0); }}
                         className={`flex flex-col items-center justify-center p-2 rounded-xl border text-center transition-all cursor-pointer ${isSelected
-                            ? 'bg-cyan-950/70 border-cyan-500 text-cyan-300 shadow-md shadow-cyan-500/10'
-                            : 'bg-[#10141D] border-[#233045] text-slate-400 hover:border-[#2B3C57] hover:text-slate-200'
+                          ? 'bg-cyan-950/70 border-cyan-500 text-cyan-300 shadow-md shadow-cyan-500/10'
+                          : 'bg-[#10141D] border-[#233045] text-slate-400 hover:border-[#2B3C57] hover:text-slate-200'
                           }`}
                         title={`${preset.name}: Max page size on current sheet is ${sigMax.pageW_in}" × ${sigMax.pageH_in}" (${sigMax.pageW_mm} × ${sigMax.pageH_mm} mm)`}
                       >
@@ -2424,8 +2628,8 @@ export default function ImpositionSection({
                         key={b.value}
                         onClick={() => setBindingStyle(b.value)}
                         className={`p-2.5 rounded-xl border text-left transition-all ${isSelected
-                            ? 'bg-cyan-950/70 border-cyan-500 text-cyan-200'
-                            : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-slate-200'
+                          ? 'bg-cyan-950/70 border-cyan-500 text-cyan-200'
+                          : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-slate-200'
                           }`}
                       >
                         <div className="flex items-center gap-1.5 font-bold font-mono text-xs mb-1">
@@ -2603,8 +2807,8 @@ export default function ImpositionSection({
                       type="button"
                       onClick={() => setBoxStyle(style.id)}
                       className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${boxStyle === style.id
-                          ? 'bg-emerald-950/60 border-emerald-500 text-emerald-300 shadow-md shadow-emerald-500/10'
-                          : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-slate-200'
+                        ? 'bg-emerald-950/60 border-emerald-500 text-emerald-300 shadow-md shadow-emerald-500/10'
+                        : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-slate-200'
                         }`}
                     >
                       <div className="text-xs font-bold font-mono">{style.label}</div>
@@ -2829,11 +3033,10 @@ export default function ImpositionSection({
                                   setLayoutShiftY(0);
                                   setTimeout(() => handleFitSheetToLayout(), 50);
                                 }}
-                                className={`py-1.5 px-2 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${
-                                  boxCols === 2 && boxRows === Math.ceil(n / 2)
+                                className={`py-1.5 px-2 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${boxCols === 2 && boxRows === Math.ceil(n / 2)
                                     ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm shadow-cyan-500/20'
                                     : 'bg-[#10141D] text-slate-300 border-[#233045] hover:text-white hover:border-slate-500'
-                                }`}
+                                  }`}
                                 title={`2×${Math.ceil(n / 2)} Balanced Grid`}
                               >
                                 ⊞ {n}-Up Grid (2×{Math.ceil(n / 2)})
@@ -2849,11 +3052,10 @@ export default function ImpositionSection({
                                 setLayoutShiftY(0);
                                 setTimeout(() => handleFitSheetToLayout(), 50);
                               }}
-                              className={`py-1.5 px-2 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${
-                                boxCols === n && boxRows === 1
+                              className={`py-1.5 px-2 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${boxCols === n && boxRows === 1
                                   ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm shadow-cyan-500/20'
                                   : 'bg-[#10141D] text-slate-300 border-[#233045] hover:text-white hover:border-slate-500'
-                              }`}
+                                }`}
                               title={`${n} Columns side-by-side horizontal (${n}×1)`}
                             >
                               ↔️ {n} Columns ({n}×1)
@@ -2868,11 +3070,10 @@ export default function ImpositionSection({
                                 setLayoutShiftY(0);
                                 setTimeout(() => handleFitSheetToLayout(), 50);
                               }}
-                              className={`py-1.5 px-2 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${
-                                boxCols === 1 && boxRows === n
+                              className={`py-1.5 px-2 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${boxCols === 1 && boxRows === n
                                   ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm shadow-cyan-500/20'
                                   : 'bg-[#10141D] text-slate-300 border-[#233045] hover:text-white hover:border-slate-500'
-                              }`}
+                                }`}
                               title={`1 Column vertical stacked (1×${n})`}
                             >
                               ↕️ 1 Column (1×{n})
@@ -2977,15 +3178,7 @@ export default function ImpositionSection({
                       const newMode = e.target.value;
                       setInterlockMode(newMode);
                       if (newMode === 'INTERLOCKING' || newMode === 'DUTCH') {
-                        if (boxGutterY >= 0) {
-                          const isInch = packagingUnit === 'inch';
-                          const tuck = (parseFloat(tuckFlapHeight) || (isInch ? 1.38 : 35)) * (isInch ? 25.4 : 1);
-                          const nestY_MM = -Math.max(0, tuck - 3.0);
-                          const nestY = isInch ? Math.round((nestY_MM / 25.4) * 100) / 100 : Math.round(nestY_MM * 10) / 10;
-                          handleBoxGutterYChange(nestY);
-                          handleBoxGutterXChange(isInch ? 0.118 : 3.0);
-                          setBoxGuttersLinked(false);
-                        }
+                        handleAutoCADInterlock();
                       } else if (newMode === 'STANDARD') {
                         if (boxGutterY < 0) {
                           handleBoxGutterYChange(packagingUnit === 'inch' ? 0.118 : 3.0);
@@ -3017,11 +3210,10 @@ export default function ImpositionSection({
                     </div>
                   </div>
 
-                  <div className={`flex items-center justify-between p-2.5 rounded-lg border transition-all ${
-                    dielineOverlay
+                  <div className={`flex items-center justify-between p-2.5 rounded-lg border transition-all ${dielineOverlay
                       ? 'bg-[#121E33] border-cyan-500/50 shadow-sm shadow-cyan-950/40'
                       : 'bg-[#141C2A] border-[#233045]'
-                  }`}>
+                    }`}>
                     <div className="flex items-start gap-2.5">
                       <input
                         type="checkbox"
@@ -3145,9 +3337,8 @@ export default function ImpositionSection({
                           <div className="flex items-center justify-between">
                             <span className="font-bold">{sz.label}</span>
                             {sz.rankBadge && (
-                              <span className={`text-[8px] px-1 py-0.2 rounded font-bold ${
-                                isR1 ? 'bg-emerald-500 text-slate-950' : isR2 ? 'bg-lime-400 text-slate-950' : 'bg-yellow-400 text-slate-950'
-                              }`}>
+                              <span className={`text-[8px] px-1 py-0.2 rounded font-bold ${isR1 ? 'bg-emerald-500 text-slate-950' : isR2 ? 'bg-lime-400 text-slate-950' : 'bg-yellow-400 text-slate-950'
+                                }`}>
                                 {sz.rankBadge}
                               </span>
                             )}
@@ -3185,22 +3376,20 @@ export default function ImpositionSection({
                       <button
                         type="button"
                         onClick={() => handleToggleSheetOrientation('PORTRAIT')}
-                        className={`py-1 px-2 rounded-lg border text-[11px] font-mono font-medium flex items-center justify-center gap-1 transition-all cursor-pointer ${
-                          sheetOrientation === 'PORTRAIT'
+                        className={`py-1 px-2 rounded-lg border text-[11px] font-mono font-medium flex items-center justify-center gap-1 transition-all cursor-pointer ${sheetOrientation === 'PORTRAIT'
                             ? 'bg-cyan-950 border-cyan-500 text-cyan-200 font-bold'
                             : 'bg-[#141C2A] border-[#233045] text-slate-400 hover:text-white'
-                        }`}
+                          }`}
                       >
                         <span>↕ Portrait</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => handleToggleSheetOrientation('LANDSCAPE')}
-                        className={`py-1 px-2 rounded-lg border text-[11px] font-mono font-medium flex items-center justify-center gap-1 transition-all cursor-pointer ${
-                          sheetOrientation === 'LANDSCAPE'
+                        className={`py-1 px-2 rounded-lg border text-[11px] font-mono font-medium flex items-center justify-center gap-1 transition-all cursor-pointer ${sheetOrientation === 'LANDSCAPE'
                             ? 'bg-cyan-950 border-cyan-500 text-cyan-200 font-bold'
                             : 'bg-[#141C2A] border-[#233045] text-slate-400 hover:text-white'
-                        }`}
+                          }`}
                       >
                         <span>↔ Landscape</span>
                       </button>
@@ -3238,11 +3427,10 @@ export default function ImpositionSection({
                   <button
                     type="button"
                     onClick={() => setBoxGuttersLinked(prev => !prev)}
-                    className={`text-[10px] font-mono px-2 py-0.5 rounded border flex items-center gap-1 transition-all cursor-pointer ${
-                      boxGuttersLinked
+                    className={`text-[10px] font-mono px-2 py-0.5 rounded border flex items-center gap-1 transition-all cursor-pointer ${boxGuttersLinked
                         ? 'bg-cyan-950/80 border-cyan-500 text-cyan-300 font-bold'
                         : 'bg-[#141C2A] border-[#233045] text-slate-400 hover:text-white'
-                    }`}
+                      }`}
                     title={boxGuttersLinked ? "Horizontal & Vertical gaps are linked" : "Adjust horizontal and vertical gaps independently"}
                   >
                     {boxGuttersLinked ? <Link2 className="w-3 h-3 text-cyan-400" /> : <Unlink className="w-3 h-3 text-amber-400" />}
@@ -3263,11 +3451,10 @@ export default function ImpositionSection({
                       handleBoxGutterXChange(val);
                       handleBoxGutterYChange(val);
                     }}
-                    className={`px-3 py-1 rounded-lg font-mono text-[10px] font-bold border transition-all cursor-pointer shadow-sm flex items-center gap-1.5 ${
-                      Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.197 : 5.0)) < 0.01
+                    className={`px-3 py-1 rounded-lg font-mono text-[10px] font-bold border transition-all cursor-pointer shadow-sm flex items-center gap-1.5 ${Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.197 : 5.0)) < 0.01
                         ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-emerald-500/30 font-extrabold'
                         : 'bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 border-emerald-600'
-                    }`}
+                      }`}
                     title="Strict 5.0 mm total space between adjacent ups (Standard for 2-Up)"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
@@ -3281,11 +3468,10 @@ export default function ImpositionSection({
                       handleBoxGutterXChange(val);
                       handleBoxGutterYChange(val);
                     }}
-                    className={`px-3 py-1 rounded-lg font-mono text-[10px] font-bold border transition-all cursor-pointer shadow-sm flex items-center gap-1.5 ${
-                      Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.098 : 2.5)) < 0.01
+                    className={`px-3 py-1 rounded-lg font-mono text-[10px] font-bold border transition-all cursor-pointer shadow-sm flex items-center gap-1.5 ${Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.098 : 2.5)) < 0.01
                         ? 'bg-cyan-500 text-slate-950 border-cyan-400 shadow-cyan-500/30 font-extrabold'
                         : 'bg-cyan-950/70 hover:bg-cyan-900/80 text-cyan-300 border-cyan-600'
-                    }`}
+                      }`}
                     title="Strict 2.5 mm uniform space between all adjacent ups (Standard for 4-Up)"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
@@ -3294,31 +3480,15 @@ export default function ImpositionSection({
 
                   <button
                     type="button"
-                    onClick={() => {
-                      const isInch = packagingUnit === 'inch';
-                      const tuck = (parseFloat(tuckFlapHeight) || (isInch ? 1.38 : 35)) * (isInch ? 25.4 : 1);
-                      const clearance = 3.0; // exact 3mm clearance
-                      const nestY_MM = -Math.max(0, tuck - clearance);
-                      const nestY = isInch ? Math.round((nestY_MM / 25.4) * 100) / 100 : Math.round(nestY_MM * 10) / 10;
-                      const g3 = isInch ? 0.118 : 3.0;
-                      handleBoxGutterXChange(g3);
-                      handleBoxGutterYChange(nestY);
-                      setInterlockShiftX(0);
-                      setInterlockShiftY(0);
-                      setInterlockMode('INTERLOCKING');
-                      setBoxGuttersLinked(false);
-                    }}
-                    className={`px-3 py-1 rounded-lg font-mono text-[10px] font-bold border transition-all cursor-pointer shadow-sm flex items-center gap-1.5 ${
-                      interlockMode === 'INTERLOCKING' &&
-                      boxGutterY < 0 &&
-                      Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01
+                    onClick={handleAutoCADInterlock}
+                    className={`px-3 py-1 rounded-lg font-mono text-[10px] font-bold border transition-all cursor-pointer shadow-sm flex items-center gap-1.5 ${interlockMode === 'INTERLOCKING' && boxGutterY < 0
                         ? 'bg-gradient-to-r from-indigo-600 to-blue-600 text-white font-extrabold border-indigo-400 shadow-indigo-600/40'
                         : 'bg-indigo-950/70 hover:bg-indigo-900/80 text-indigo-300 border-indigo-600'
-                    }`}
-                    title="Nests interlocking cartons with strict 3.0 mm die clearance overall between opposing tuck flaps"
+                      }`}
+                    title="Nests interlocking cartons tightly with zero gap between opposing tuck flaps"
                   >
                     <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
-                    <span>{packagingUnit === 'inch' ? '🔄 Strict 0.118" Interlock (3mm Overall)' : '🔄 Strict 3.0 mm Interlock Gap Overall'}</span>
+                    <span>🔄 180° Interlock (Zero Gap)</span>
                   </button>
 
                   <button
@@ -3329,12 +3499,11 @@ export default function ImpositionSection({
                       handleBoxGutterYChange(val);
                       setBoxGuttersLinked(true);
                     }}
-                    className={`px-3 py-1 rounded-lg font-mono text-[10px] font-bold border transition-all cursor-pointer shadow-sm flex items-center gap-1.5 ${
-                      Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01 &&
-                      Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01
+                    className={`px-3 py-1 rounded-lg font-mono text-[10px] font-bold border transition-all cursor-pointer shadow-sm flex items-center gap-1.5 ${Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01 &&
+                        Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01
                         ? 'bg-gradient-to-r from-emerald-600 to-cyan-600 text-white border-emerald-400 shadow-emerald-600/40 font-extrabold'
                         : 'bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 border-emerald-600'
-                    }`}
+                      }`}
                     title="Strict 3.0 mm (0.118 in) uniform gap between cartons in both X (columns) and Y (rows)"
                   >
                     <Sparkles className="w-3.5 h-3.5 text-emerald-300" />
@@ -3379,23 +3548,11 @@ export default function ImpositionSection({
                   <div className="flex items-center gap-1 ml-auto">
                     <button
                       type="button"
-                      onClick={() => {
-                        setInterlockMode('INTERLOCKING');
-                        if (boxGutterY >= 0) {
-                          const isInch = packagingUnit === 'inch';
-                          const tuck = (parseFloat(tuckFlapHeight) || (isInch ? 1.38 : 35)) * (isInch ? 25.4 : 1);
-                          const nestY_MM = -Math.max(0, tuck - 3.0);
-                          const nestY = isInch ? Math.round((nestY_MM / 25.4) * 100) / 100 : Math.round(nestY_MM * 10) / 10;
-                          handleBoxGutterYChange(nestY);
-                          handleBoxGutterXChange(isInch ? 0.118 : 3.0);
-                          setBoxGuttersLinked(false);
-                        }
-                      }}
-                      className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${
-                        interlockMode === 'INTERLOCKING'
+                      onClick={handleAutoCADInterlock}
+                      className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${interlockMode === 'INTERLOCKING'
                           ? 'bg-indigo-600 border-indigo-400 text-white shadow-sm'
                           : 'bg-[#141C2A] border-[#233045] text-slate-400 hover:text-white'
-                      }`}
+                        }`}
                       title="180° alternating rows (Dutch) for tight flap interlocking"
                     >
                       <span>🔄 180° Interlock</span>
@@ -3408,11 +3565,10 @@ export default function ImpositionSection({
                           handleBoxGutterYChange(packagingUnit === 'inch' ? 0.118 : 3.0);
                         }
                       }}
-                      className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${
-                        interlockMode === 'STANDARD'
+                      className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${interlockMode === 'STANDARD'
                           ? 'bg-slate-700 border-slate-400 text-white shadow-sm'
                           : 'bg-[#141C2A] border-[#233045] text-slate-400 hover:text-white'
-                      }`}
+                        }`}
                       title="0° all ups uniform straight"
                     >
                       <span>⬆️ 0° Uniform</span>
@@ -3421,26 +3577,15 @@ export default function ImpositionSection({
 
                   <button
                     type="button"
-                    onClick={() => {
-                      const isInch = packagingUnit === 'inch';
-                      const rawTuck = parseFloat(tuckFlapHeight) || (isInch ? 1.5 : 35);
-                      const tuckMM = isInch ? rawTuck * 25.4 : (rawTuck < 5 ? rawTuck * 25.4 : rawTuck);
-                      const clearanceMM = 3.0; // Strict 3.0 mm (0.118") die clearance
-                      const nestY_MM = -Math.max(0, tuckMM - clearanceMM);
-                      const nestY = isInch ? Math.round((nestY_MM / 25.4) * 100) / 100 : Math.round(nestY_MM * 10) / 10;
-                      handleBoxGutterYChange(nestY);
-                      handleBoxGutterXChange(isInch ? 0.118 : 3.0);
-                      setInterlockMode('INTERLOCKING');
-                    }}
-                    className={`px-2.5 py-1 rounded-lg font-mono text-[10px] border transition-all cursor-pointer shadow-sm flex items-center gap-1 ${
-                      boxGutterY < 0 && Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01
+                    onClick={handleAutoCADInterlock}
+                    className={`px-2.5 py-1 rounded-lg font-mono text-[10px] border transition-all cursor-pointer shadow-sm flex items-center gap-1 ${boxGutterY < 0
                         ? 'bg-indigo-600 text-white font-extrabold border-indigo-400 shadow-indigo-600/30'
                         : 'bg-indigo-950/60 hover:bg-indigo-900/70 text-indigo-300 border-indigo-700'
-                    }`}
-                    title="Nests interlocking tuck flaps into opposing rows with exact 3.0 mm die clearance"
+                      }`}
+                    title="Nests interlocking tuck flaps into opposing rows with zero gap"
                   >
                     <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
-                    <span>Auto-Nest (3.0 mm Flap Clearance)</span>
+                    <span>Auto-Nest (Zero Gap Interlock)</span>
                   </button>
                 </div>
 
@@ -3479,11 +3624,10 @@ export default function ImpositionSection({
                       <button
                         type="button"
                         onClick={() => handleBoxGutterXChange(0)}
-                        className={`text-[9px] font-mono px-2 py-0.5 rounded border transition-all cursor-pointer ${
-                          boxGutterX === 0
+                        className={`text-[9px] font-mono px-2 py-0.5 rounded border transition-all cursor-pointer ${boxGutterX === 0
                             ? 'bg-emerald-500 text-slate-950 font-bold border-emerald-400 shadow-sm shadow-emerald-500/30'
                             : 'bg-emerald-950/60 border-emerald-700 text-emerald-300 hover:text-white'
-                        }`}
+                          }`}
                         title="Zero Gap between cartons (Touch / Butt-Cut)"
                       >
                         0.00 (Zero Gap)
@@ -3491,11 +3635,10 @@ export default function ImpositionSection({
                       <button
                         type="button"
                         onClick={() => handleBoxGutterXChange(packagingUnit === 'inch' ? 0.197 : 5.0)}
-                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
-                          Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.197 : 5.0)) < 0.01
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.197 : 5.0)) < 0.01
                             ? 'bg-cyan-500 text-slate-950 font-bold border-cyan-400'
                             : 'bg-[#10141D] border-[#1E293B] text-slate-400 hover:text-white'
-                        }`}
+                          }`}
                         title="Strict 5.0 mm space between products"
                       >
                         {packagingUnit === 'inch' ? '5mm' : '5.0mm'}
@@ -3503,11 +3646,10 @@ export default function ImpositionSection({
                       <button
                         type="button"
                         onClick={() => handleBoxGutterXChange(packagingUnit === 'inch' ? 0.098 : 2.5)}
-                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
-                          Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.098 : 2.5)) < 0.01
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.098 : 2.5)) < 0.01
                             ? 'bg-cyan-500 text-slate-950 font-bold border-cyan-400'
                             : 'bg-[#10141D] border-[#1E293B] text-slate-400 hover:text-white'
-                        }`}
+                          }`}
                         title="2.5 mm spacing between products"
                       >
                         {packagingUnit === 'inch' ? '2.5mm' : '2.5mm'}
@@ -3515,22 +3657,20 @@ export default function ImpositionSection({
                       <button
                         type="button"
                         onClick={() => handleBoxGutterXChange(packagingUnit === 'inch' ? 0.118 : 3.0)}
-                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
-                          Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01
                             ? 'bg-cyan-950 border-cyan-500 text-cyan-300 font-bold'
                             : 'bg-[#10141D] border-[#1E293B] text-slate-400 hover:text-white'
-                        }`}
+                          }`}
                       >
                         {packagingUnit === 'inch' ? '3mm' : '3.0mm'}
                       </button>
                       <button
                         type="button"
                         onClick={() => handleBoxGutterXChange(packagingUnit === 'inch' ? 0.315 : 8.0)}
-                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
-                          Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.315 : 8.0)) < 0.01
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.315 : 8.0)) < 0.01
                             ? 'bg-cyan-950 border-cyan-500 text-cyan-300 font-bold'
                             : 'bg-[#10141D] border-[#1E293B] text-slate-400 hover:text-white'
-                        }`}
+                          }`}
                       >
                         {packagingUnit === 'inch' ? '8mm' : '8.0mm'}
                       </button>
@@ -3570,11 +3710,10 @@ export default function ImpositionSection({
                       <button
                         type="button"
                         onClick={() => handleBoxGutterYChange(0)}
-                        className={`text-[9px] font-mono px-2 py-0.5 rounded border transition-all cursor-pointer ${
-                          boxGutterY === 0
+                        className={`text-[9px] font-mono px-2 py-0.5 rounded border transition-all cursor-pointer ${boxGutterY === 0
                             ? 'bg-emerald-500 text-slate-950 font-bold border-emerald-400 shadow-sm shadow-emerald-500/30'
                             : 'bg-emerald-950/60 border-emerald-700 text-emerald-300 hover:text-white'
-                        }`}
+                          }`}
                         title="Zero Gap between cartons (Touch / Butt-Cut)"
                       >
                         0.00 (Zero Gap)
@@ -3582,11 +3721,10 @@ export default function ImpositionSection({
                       <button
                         type="button"
                         onClick={() => handleBoxGutterYChange(packagingUnit === 'inch' ? 0.197 : 5.0)}
-                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
-                          Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.197 : 5.0)) < 0.01
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.197 : 5.0)) < 0.01
                             ? 'bg-cyan-500 text-slate-950 font-bold border-cyan-400'
                             : 'bg-[#10141D] border-[#1E293B] text-slate-400 hover:text-white'
-                        }`}
+                          }`}
                         title="Strict 5.0 mm space between products"
                       >
                         {packagingUnit === 'inch' ? '5mm' : '5.0mm'}
@@ -3594,11 +3732,10 @@ export default function ImpositionSection({
                       <button
                         type="button"
                         onClick={() => handleBoxGutterYChange(packagingUnit === 'inch' ? 0.098 : 2.5)}
-                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
-                          Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.098 : 2.5)) < 0.01
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.098 : 2.5)) < 0.01
                             ? 'bg-cyan-500 text-slate-950 font-bold border-cyan-400'
                             : 'bg-[#10141D] border-[#1E293B] text-slate-400 hover:text-white'
-                        }`}
+                          }`}
                         title="2.5 mm spacing between products"
                       >
                         {packagingUnit === 'inch' ? '2.5mm' : '2.5mm'}
@@ -3606,22 +3743,20 @@ export default function ImpositionSection({
                       <button
                         type="button"
                         onClick={() => handleBoxGutterYChange(packagingUnit === 'inch' ? 0.118 : 3.0)}
-                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
-                          Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01
                             ? 'bg-cyan-950 border-cyan-500 text-cyan-300 font-bold'
                             : 'bg-[#10141D] border-[#1E293B] text-slate-400 hover:text-white'
-                        }`}
+                          }`}
                       >
                         {packagingUnit === 'inch' ? '3mm' : '3.0mm'}
                       </button>
                       <button
                         type="button"
                         onClick={() => handleBoxGutterYChange(packagingUnit === 'inch' ? 0.315 : 8.0)}
-                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
-                          Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.315 : 8.0)) < 0.01
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.315 : 8.0)) < 0.01
                             ? 'bg-cyan-950 border-cyan-500 text-cyan-300 font-bold'
                             : 'bg-[#10141D] border-[#1E293B] text-slate-400 hover:text-white'
-                        }`}
+                          }`}
                       >
                         {packagingUnit === 'inch' ? '8mm' : '8.0mm'}
                       </button>
@@ -3637,9 +3772,8 @@ export default function ImpositionSection({
                           handleBoxGutterXChange(isInch ? 0.118 : 3.0);
                           setInterlockMode('INTERLOCKING');
                         }}
-                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
-                          boxGutterY < 0 ? 'bg-indigo-600 text-white font-bold border-indigo-400' : 'bg-[#10141D] border-[#1E293B] text-slate-400 hover:text-white'
-                        }`}
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${boxGutterY < 0 ? 'bg-indigo-600 text-white font-bold border-indigo-400' : 'bg-[#10141D] border-[#1E293B] text-slate-400 hover:text-white'
+                          }`}
                         title="Nest interlocking flaps with exact 3.0 mm clearance"
                       >
                         Nest (3mm)
@@ -3656,9 +3790,8 @@ export default function ImpositionSection({
                           handleBoxGutterXChange(isInch ? 0.197 : 5.0);
                           setInterlockMode('INTERLOCKING');
                         }}
-                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
-                          boxGutterY < 0 ? 'bg-indigo-950 border-indigo-600 text-indigo-300' : 'bg-[#10141D] border-[#1E293B] text-slate-400 hover:text-white'
-                        }`}
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${boxGutterY < 0 ? 'bg-indigo-950 border-indigo-600 text-indigo-300' : 'bg-[#10141D] border-[#1E293B] text-slate-400 hover:text-white'
+                          }`}
                         title="Nest interlocking flaps with exact 5.0 mm clearance"
                       >
                         Nest (5mm)
@@ -3675,12 +3808,12 @@ export default function ImpositionSection({
                     <span className="text-cyan-400 font-bold">↕ Gap Y: {boxGutterY}{packagingUnit === 'inch' ? '"' : ' mm'}</span>
                   </div>
                   {Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01 &&
-                   Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01 && (
-                    <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2 py-0.5 rounded text-[9px] font-bold flex items-center gap-1">
-                      <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                      <span>✓ Exact 3.0 mm Uniform Gap Overall</span>
-                    </span>
-                  )}
+                    Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01 && (
+                      <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2 py-0.5 rounded text-[9px] font-bold flex items-center gap-1">
+                        <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                        <span>✓ Exact 3.0 mm Uniform Gap Overall</span>
+                      </span>
+                    )}
                 </div>
 
                 {/* ─── Interactive Layout Positioning & Individual Up Drag Nudge ─── */}
@@ -3721,13 +3854,12 @@ export default function ImpositionSection({
                           key={`up-sel-pill-${uIdx}`}
                           type="button"
                           onClick={() => setSelectedUpIndex(uIdx)}
-                          className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${
-                            isSel
+                          className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${isSel
                               ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-sm shadow-amber-500/30'
                               : hasShift
                                 ? 'bg-cyan-950/80 text-cyan-300 border-cyan-500'
                                 : 'bg-[#10141D] text-slate-400 border-[#233045] hover:text-white'
-                          }`}
+                            }`}
                         >
                           <span>UP #{uIdx + 1}</span>
                           {hasShift && <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />}
@@ -3737,11 +3869,10 @@ export default function ImpositionSection({
                     <button
                       type="button"
                       onClick={() => setSelectedUpIndex(null)}
-                      className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border transition-all cursor-pointer ${
-                        selectedUpIndex === null
+                      className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border transition-all cursor-pointer ${selectedUpIndex === null
                           ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm'
                           : 'bg-[#10141D] text-slate-400 border-[#233045] hover:text-white'
-                      }`}
+                        }`}
                       title="Nudge entire sheet layout"
                     >
                       ALL (Sheet)
@@ -3843,9 +3974,8 @@ export default function ImpositionSection({
                           key={s}
                           type="button"
                           onClick={() => setNudgeStep(s)}
-                          className={`px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
-                            nudgeStep === s ? 'bg-cyan-600 text-white border-cyan-400 font-bold' : 'bg-[#10141D] text-slate-400 border-[#233045]'
-                          }`}
+                          className={`px-1.5 py-0.5 rounded border transition-all cursor-pointer ${nudgeStep === s ? 'bg-cyan-600 text-white border-cyan-400 font-bold' : 'bg-[#10141D] text-slate-400 border-[#233045]'
+                            }`}
                         >
                           {s}mm
                         </button>
@@ -3907,11 +4037,10 @@ export default function ImpositionSection({
                       <button
                         type="button"
                         onClick={() => setMultiPageGang(prev => !prev)}
-                        className={`px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold border transition-all cursor-pointer ${
-                          multiPageGang
+                        className={`px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold border transition-all cursor-pointer ${multiPageGang
                             ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-sm'
                             : 'bg-[#10141D] text-slate-400 border-[#233045]'
-                        }`}
+                          }`}
                       >
                         {multiPageGang ? '✓ COMBO GANG ACTIVE' : 'STEP & REPEAT'}
                       </button>
@@ -3993,11 +4122,10 @@ export default function ImpositionSection({
                   <button
                     type="button"
                     onClick={() => setTrimLinked(prev => !prev)}
-                    className={`text-[10px] font-mono px-2 py-0.5 rounded border flex items-center gap-1 transition-all cursor-pointer ${
-                      trimLinked
+                    className={`text-[10px] font-mono px-2 py-0.5 rounded border flex items-center gap-1 transition-all cursor-pointer ${trimLinked
                         ? 'bg-cyan-950/80 border-cyan-500 text-cyan-300 font-bold'
                         : 'bg-[#141C2A] border-[#233045] text-slate-400 hover:text-white'
-                    }`}
+                      }`}
                     title={trimLinked ? "Top & Bottom margins are synchronized" : "Adjust top and bottom margins independently"}
                   >
                     {trimLinked ? <Link2 className="w-3 h-3 text-cyan-400" /> : <Unlink className="w-3 h-3 text-amber-400" />}
@@ -4055,11 +4183,10 @@ export default function ImpositionSection({
 
                   {/* Explicit Trim Title Header Checkbox: ONLY checked when user ticks it */}
                   <label
-                    className={`px-2.5 py-1.5 rounded-lg font-mono text-[10px] flex items-center gap-1.5 border transition-all cursor-pointer select-none ${
-                      trimHeader
+                    className={`px-2.5 py-1.5 rounded-lg font-mono text-[10px] flex items-center gap-1.5 border transition-all cursor-pointer select-none ${trimHeader
                         ? 'bg-amber-500 text-slate-950 border-amber-400 font-bold shadow-md shadow-amber-500/20'
                         : 'bg-[#10141D] text-slate-400 border-[#233045] hover:border-slate-600 hover:text-slate-200 font-medium'
-                    }`}
+                      }`}
                     title="Trim off top title block, KLD text, or slug line (only enabled when you check this)"
                   >
                     <input
@@ -4121,131 +4248,131 @@ export default function ImpositionSection({
 
                 {/* 4-Sided Artwork Trim Inputs (Collapsible for Clean, Simple UI) */}
                 {showManualMargins && (
-                <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#1C2637]">
-                  {/* Top Margin Trim */}
-                  <div className="p-2 rounded-lg bg-[#141C2A] border border-[#233045] space-y-1">
-                    <div className="flex items-center justify-between text-[10px] font-mono">
-                      <label className="text-cyan-300 font-bold flex items-center gap-1">
-                        <MoveVertical className="w-3 h-3 text-cyan-400" />
-                        <span>Trim Top</span>
-                      </label>
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          min="0"
-                          max={packagingUnit === 'inch' ? 5 : 200}
-                          step={packagingUnit === 'inch' ? 0.01 : 0.5}
-                          value={trimTop}
-                          onChange={(e) => handleTrimTopChange(e.target.value)}
-                          className="w-14 bg-[#10141D] border border-[#233045] focus:border-cyan-400 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
-                        />
-                        <span className="text-[9px] text-slate-400">{packagingUnit === 'inch' ? '"' : 'mm'}</span>
+                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#1C2637]">
+                    {/* Top Margin Trim */}
+                    <div className="p-2 rounded-lg bg-[#141C2A] border border-[#233045] space-y-1">
+                      <div className="flex items-center justify-between text-[10px] font-mono">
+                        <label className="text-cyan-300 font-bold flex items-center gap-1">
+                          <MoveVertical className="w-3 h-3 text-cyan-400" />
+                          <span>Trim Top</span>
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min="0"
+                            max={packagingUnit === 'inch' ? 5 : 200}
+                            step={packagingUnit === 'inch' ? 0.01 : 0.5}
+                            value={trimTop}
+                            onChange={(e) => handleTrimTopChange(e.target.value)}
+                            className="w-14 bg-[#10141D] border border-[#233045] focus:border-cyan-400 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                          />
+                          <span className="text-[9px] text-slate-400">{packagingUnit === 'inch' ? '"' : 'mm'}</span>
+                        </div>
                       </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max={packagingUnit === 'inch' ? 4 : 150}
+                        step={packagingUnit === 'inch' ? 0.01 : 0.5}
+                        value={trimTop}
+                        onChange={(e) => handleTrimTopChange(e.target.value)}
+                        className="w-full accent-cyan-400"
+                      />
                     </div>
-                    <input
-                      type="range"
-                      min="0"
-                      max={packagingUnit === 'inch' ? 4 : 150}
-                      step={packagingUnit === 'inch' ? 0.01 : 0.5}
-                      value={trimTop}
-                      onChange={(e) => handleTrimTopChange(e.target.value)}
-                      className="w-full accent-cyan-400"
-                    />
-                  </div>
 
-                  {/* Bottom Margin Trim */}
-                  <div className="p-2 rounded-lg bg-[#141C2A] border border-[#233045] space-y-1">
-                    <div className="flex items-center justify-between text-[10px] font-mono">
-                      <label className="text-cyan-300 font-bold flex items-center gap-1">
-                        <MoveVertical className="w-3 h-3 text-cyan-400" />
-                        <span>Trim Bottom</span>
-                      </label>
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          min="0"
-                          max={packagingUnit === 'inch' ? 5 : 200}
-                          step={packagingUnit === 'inch' ? 0.01 : 0.5}
-                          value={trimBottom}
-                          onChange={(e) => handleTrimBottomChange(e.target.value)}
-                          className="w-14 bg-[#10141D] border border-[#233045] focus:border-cyan-400 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
-                        />
-                        <span className="text-[9px] text-slate-400">{packagingUnit === 'inch' ? '"' : 'mm'}</span>
+                    {/* Bottom Margin Trim */}
+                    <div className="p-2 rounded-lg bg-[#141C2A] border border-[#233045] space-y-1">
+                      <div className="flex items-center justify-between text-[10px] font-mono">
+                        <label className="text-cyan-300 font-bold flex items-center gap-1">
+                          <MoveVertical className="w-3 h-3 text-cyan-400" />
+                          <span>Trim Bottom</span>
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min="0"
+                            max={packagingUnit === 'inch' ? 5 : 200}
+                            step={packagingUnit === 'inch' ? 0.01 : 0.5}
+                            value={trimBottom}
+                            onChange={(e) => handleTrimBottomChange(e.target.value)}
+                            className="w-14 bg-[#10141D] border border-[#233045] focus:border-cyan-400 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                          />
+                          <span className="text-[9px] text-slate-400">{packagingUnit === 'inch' ? '"' : 'mm'}</span>
+                        </div>
                       </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max={packagingUnit === 'inch' ? 4 : 150}
+                        step={packagingUnit === 'inch' ? 0.01 : 0.5}
+                        value={trimBottom}
+                        onChange={(e) => handleTrimBottomChange(e.target.value)}
+                        className="w-full accent-cyan-400"
+                      />
                     </div>
-                    <input
-                      type="range"
-                      min="0"
-                      max={packagingUnit === 'inch' ? 4 : 150}
-                      step={packagingUnit === 'inch' ? 0.01 : 0.5}
-                      value={trimBottom}
-                      onChange={(e) => handleTrimBottomChange(e.target.value)}
-                      className="w-full accent-cyan-400"
-                    />
-                  </div>
 
-                  {/* Left Margin Trim */}
-                  <div className="p-2 rounded-lg bg-[#141C2A] border border-[#233045] space-y-1">
-                    <div className="flex items-center justify-between text-[10px] font-mono">
-                      <label className="text-slate-300 font-bold flex items-center gap-1">
-                        <MoveHorizontal className="w-3 h-3 text-cyan-400" />
-                        <span>Trim Left</span>
-                      </label>
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          min="0"
-                          max={packagingUnit === 'inch' ? 5 : 150}
-                          step={packagingUnit === 'inch' ? 0.01 : 0.5}
-                          value={trimLeft}
-                          onChange={(e) => handleTrimLeftChange(e.target.value)}
-                          className="w-14 bg-[#10141D] border border-[#233045] focus:border-cyan-400 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
-                        />
-                        <span className="text-[9px] text-slate-400">{packagingUnit === 'inch' ? '"' : 'mm'}</span>
+                    {/* Left Margin Trim */}
+                    <div className="p-2 rounded-lg bg-[#141C2A] border border-[#233045] space-y-1">
+                      <div className="flex items-center justify-between text-[10px] font-mono">
+                        <label className="text-slate-300 font-bold flex items-center gap-1">
+                          <MoveHorizontal className="w-3 h-3 text-cyan-400" />
+                          <span>Trim Left</span>
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min="0"
+                            max={packagingUnit === 'inch' ? 5 : 150}
+                            step={packagingUnit === 'inch' ? 0.01 : 0.5}
+                            value={trimLeft}
+                            onChange={(e) => handleTrimLeftChange(e.target.value)}
+                            className="w-14 bg-[#10141D] border border-[#233045] focus:border-cyan-400 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                          />
+                          <span className="text-[9px] text-slate-400">{packagingUnit === 'inch' ? '"' : 'mm'}</span>
+                        </div>
                       </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max={packagingUnit === 'inch' ? 4 : 100}
+                        step={packagingUnit === 'inch' ? 0.01 : 0.5}
+                        value={trimLeft}
+                        onChange={(e) => handleTrimLeftChange(e.target.value)}
+                        className="w-full accent-cyan-400"
+                      />
                     </div>
-                    <input
-                      type="range"
-                      min="0"
-                      max={packagingUnit === 'inch' ? 4 : 100}
-                      step={packagingUnit === 'inch' ? 0.01 : 0.5}
-                      value={trimLeft}
-                      onChange={(e) => handleTrimLeftChange(e.target.value)}
-                      className="w-full accent-cyan-400"
-                    />
-                  </div>
 
-                  {/* Right Margin Trim */}
-                  <div className="p-2 rounded-lg bg-[#141C2A] border border-[#233045] space-y-1">
-                    <div className="flex items-center justify-between text-[10px] font-mono">
-                      <label className="text-slate-300 font-bold flex items-center gap-1">
-                        <MoveHorizontal className="w-3 h-3 text-cyan-400" />
-                        <span>Trim Right</span>
-                      </label>
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          min="0"
-                          max={packagingUnit === 'inch' ? 5 : 150}
-                          step={packagingUnit === 'inch' ? 0.01 : 0.5}
-                          value={trimRight}
-                          onChange={(e) => handleTrimRightChange(e.target.value)}
-                          className="w-14 bg-[#10141D] border border-[#233045] focus:border-cyan-400 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
-                        />
-                        <span className="text-[9px] text-slate-400">{packagingUnit === 'inch' ? '"' : 'mm'}</span>
+                    {/* Right Margin Trim */}
+                    <div className="p-2 rounded-lg bg-[#141C2A] border border-[#233045] space-y-1">
+                      <div className="flex items-center justify-between text-[10px] font-mono">
+                        <label className="text-slate-300 font-bold flex items-center gap-1">
+                          <MoveHorizontal className="w-3 h-3 text-cyan-400" />
+                          <span>Trim Right</span>
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min="0"
+                            max={packagingUnit === 'inch' ? 5 : 150}
+                            step={packagingUnit === 'inch' ? 0.01 : 0.5}
+                            value={trimRight}
+                            onChange={(e) => handleTrimRightChange(e.target.value)}
+                            className="w-14 bg-[#10141D] border border-[#233045] focus:border-cyan-400 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                          />
+                          <span className="text-[9px] text-slate-400">{packagingUnit === 'inch' ? '"' : 'mm'}</span>
+                        </div>
                       </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max={packagingUnit === 'inch' ? 4 : 100}
+                        step={packagingUnit === 'inch' ? 0.01 : 0.5}
+                        value={trimRight}
+                        onChange={(e) => handleTrimRightChange(e.target.value)}
+                        className="w-full accent-cyan-400"
+                      />
                     </div>
-                    <input
-                      type="range"
-                      min="0"
-                      max={packagingUnit === 'inch' ? 4 : 100}
-                      step={packagingUnit === 'inch' ? 0.01 : 0.5}
-                      value={trimRight}
-                      onChange={(e) => handleTrimRightChange(e.target.value)}
-                      className="w-full accent-cyan-400"
-                    />
                   </div>
-                </div>
                 )}
 
                 {/* Real-time Dimensions & Space Recovered Badge */}
@@ -4310,11 +4437,10 @@ export default function ImpositionSection({
               <button
                 type="button"
                 onClick={() => applyMinimumSheetSize()}
-                className={`w-full py-2.5 px-3 rounded-xl border text-xs font-mono font-bold flex items-center justify-between transition-all cursor-pointer ${
-                  !minSheetNeeded.fitsCurrent
+                className={`w-full py-2.5 px-3 rounded-xl border text-xs font-mono font-bold flex items-center justify-between transition-all cursor-pointer ${!minSheetNeeded.fitsCurrent
                     ? 'bg-gradient-to-r from-amber-950/80 via-rose-950/70 to-amber-950/80 border-amber-500 text-amber-200 animate-pulse shadow-lg shadow-amber-950/50'
                     : 'bg-emerald-950/40 hover:bg-emerald-900/40 border-emerald-500/50 text-emerald-300'
-                }`}
+                  }`}
                 title="Automatically selects the minimum sheet size where this imposition fits cleanly"
               >
                 <span className="flex items-center gap-1.5">
@@ -4468,8 +4594,8 @@ export default function ImpositionSection({
                   type="button"
                   onClick={() => handleToggleSheetOrientation('PORTRAIT')}
                   className={`py-2 px-3 rounded-xl border text-xs font-mono font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer ${sheetOrientation === 'PORTRAIT'
-                      ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200 shadow-md shadow-cyan-950/50 font-bold'
-                      : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white hover:border-slate-600'
+                    ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200 shadow-md shadow-cyan-950/50 font-bold'
+                    : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white hover:border-slate-600'
                     }`}
                 >
                   <span className="text-sm">↕️</span>
@@ -4479,8 +4605,8 @@ export default function ImpositionSection({
                   type="button"
                   onClick={() => handleToggleSheetOrientation('LANDSCAPE')}
                   className={`py-2 px-3 rounded-xl border text-xs font-mono font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer ${sheetOrientation === 'LANDSCAPE'
-                      ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200 shadow-md shadow-cyan-950/50 font-bold'
-                      : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white hover:border-slate-600'
+                    ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200 shadow-md shadow-cyan-950/50 font-bold'
+                    : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white hover:border-slate-600'
                     }`}
                 >
                   <span className="text-sm">↔️</span>
@@ -4502,8 +4628,8 @@ export default function ImpositionSection({
                   type="button"
                   onClick={() => setFitMode('NONE')}
                   className={`py-2 px-2.5 rounded-xl border text-xs font-mono font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer ${fitMode === 'NONE'
-                      ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200 shadow-md shadow-cyan-950/50 font-bold'
-                      : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white hover:border-slate-600'
+                    ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200 shadow-md shadow-cyan-950/50 font-bold'
+                    : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white hover:border-slate-600'
                     }`}
                 >
                   <span>100% Actual 1:1</span>
@@ -4512,8 +4638,8 @@ export default function ImpositionSection({
                   type="button"
                   onClick={() => setFitMode('SCALE_TO_FIT')}
                   className={`py-2 px-2.5 rounded-xl border text-xs font-mono font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer ${fitMode === 'SCALE_TO_FIT'
-                      ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200 shadow-md shadow-cyan-950/50 font-bold'
-                      : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white hover:border-slate-600'
+                    ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200 shadow-md shadow-cyan-950/50 font-bold'
+                    : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white hover:border-slate-600'
                     }`}
                 >
                   <span>Scale to Fit Sheet</span>
@@ -4526,603 +4652,602 @@ export default function ImpositionSection({
           {partMode !== 'BOX' && (
             <>
               <div className="bg-[#141C2A] border border-[#233045] rounded-2xl p-4 shadow-xl space-y-3.5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <BookOpen className="w-4 h-4 text-emerald-400" />
-                <span className="text-xs font-mono font-bold text-emerald-300 uppercase tracking-wider">2. Finished Book Size (Trim)</span>
-              </div>
-              <span className={`text-[10px] font-mono px-2 py-0.5 rounded border ${bookPreset === 'CUSTOM'
-                  ? 'bg-emerald-950/80 text-emerald-300 border-emerald-700'
-                  : bookPreset === 'AUTO'
-                    ? 'bg-cyan-950/80 text-cyan-300 border-cyan-700'
-                    : 'bg-[#10141D] text-slate-400 border-[#233045]'
-                }`}>
-                {bookPreset === 'CUSTOM' ? 'Custom Trim' : bookPreset === 'AUTO' ? 'Auto-Detect' : bookPreset}
-              </span>
-            </div>
-
-            {/* Dynamic Maximum Page Size for Selected Signature on Current Sheet */}
-            <div className="p-3 rounded-xl bg-gradient-to-r from-emerald-950/60 via-teal-950/40 to-cyan-950/40 border border-emerald-500/50 space-y-2 shadow-lg">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
-                  <span className="text-xs font-mono font-bold text-white uppercase tracking-wider">
-                    Max Page Size for {selectedLayout}PP on {sheetPreset}
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <BookOpen className="w-4 h-4 text-emerald-400" />
+                    <span className="text-xs font-mono font-bold text-emerald-300 uppercase tracking-wider">2. Finished Book Size (Trim)</span>
+                  </div>
+                  <span className={`text-[10px] font-mono px-2 py-0.5 rounded border ${bookPreset === 'CUSTOM'
+                    ? 'bg-emerald-950/80 text-emerald-300 border-emerald-700'
+                    : bookPreset === 'AUTO'
+                      ? 'bg-cyan-950/80 text-cyan-300 border-cyan-700'
+                      : 'bg-[#10141D] text-slate-400 border-[#233045]'
+                    }`}>
+                    {bookPreset === 'CUSTOM' ? 'Custom Trim' : bookPreset === 'AUTO' ? 'Auto-Detect' : bookPreset}
                   </span>
                 </div>
-                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-950 border border-emerald-500/60 text-emerald-300 font-bold">
-                  {maxPageSize.standardName}
-                </span>
-              </div>
 
-              <div className="flex items-center justify-between">
-                <div>
-                  <span className="text-lg font-mono font-bold text-emerald-300">
-                    {maxPageSize.pageW_in}" × {maxPageSize.pageH_in}"
-                  </span>
-                  <span className="text-xs font-mono text-slate-400 ml-2">
-                    ({maxPageSize.pageW_mm} × {maxPageSize.pageH_mm} mm)
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBookWidth(maxPageSize.pageW_mm);
-                    setBookHeight(maxPageSize.pageH_mm);
-                    setBookPreset('MAX_FIT');
-                    setCustomBook(false);
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold font-mono text-xs transition-all cursor-pointer shadow flex items-center gap-1"
-                  title="Apply the calculated maximum page size for this signature and sheet"
-                >
-                  <Sparkles className="w-3 h-3 text-slate-950" />
-                  <span>Apply Max Size</span>
-                </button>
-              </div>
+                {/* Dynamic Maximum Page Size for Selected Signature on Current Sheet */}
+                <div className="p-3 rounded-xl bg-gradient-to-r from-emerald-950/60 via-teal-950/40 to-cyan-950/40 border border-emerald-500/50 space-y-2 shadow-lg">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                      <span className="text-xs font-mono font-bold text-white uppercase tracking-wider">
+                        Max Page Size for {selectedLayout}PP on {sheetPreset}
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-950 border border-emerald-500/60 text-emerald-300 font-bold">
+                      {maxPageSize.standardName}
+                    </span>
+                  </div>
 
-              <p className="text-[10px] font-mono text-slate-400 leading-tight">
-                Includes all press allowances (2" on length, 1" on width) across {maxPageSize.cols} cols × {maxPageSize.rows} rows.
-              </p>
-            </div>
-
-            {/* Book Presets Dropdown */}
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="text-[11px] font-mono text-slate-400">Standard Book Trim Preset</label>
-                <span className="text-[10px] font-mono text-emerald-400 font-semibold">
-                  {bookWidth} × {bookHeight} mm ({Number(bookWidth / 25.4).toFixed(2)}" × {Number(bookHeight / 25.4).toFixed(2)}")
-                </span>
-              </div>
-              <select
-                value={bookPreset}
-                onChange={(e) => handleSelectBookPreset(e.target.value)}
-                className="w-full bg-[#10141D] border border-[#233045] rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
-              >
-                {BOOK_PRESETS.map((p) => (
-                  <option key={p.name} value={p.name}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Custom Book Trim Dimensions */}
-            <div className={`p-2.5 rounded-xl border transition-all ${bookPreset === 'CUSTOM' ? 'bg-emerald-950/40 border-emerald-500/70 shadow-sm' : 'bg-[#10141D] border-[#233045]'
-              }`}>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-[10px] font-mono text-slate-300 font-bold uppercase flex items-center gap-1.5">
-                  <span>Custom Trim Dimensions</span>
-                  {bookPreset === 'CUSTOM' && (
-                    <span className="text-[9px] px-1.5 py-0.2 rounded bg-emerald-500 text-black font-bold">Custom Active</span>
-                  )}
-                </label>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const temp = bookWidth;
-                    setBookWidth(bookHeight);
-                    setBookHeight(temp);
-                    setBookPreset('CUSTOM');
-                  }}
-                  className="text-[10px] font-mono text-emerald-400 hover:text-emerald-200 underline cursor-pointer"
-                  title="Swap Width and Height"
-                >
-                  Swap W↔H
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div className="relative">
-                  <span className="absolute left-2.5 top-2 text-[10px] font-mono text-slate-500">W:</span>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={bookWidth}
-                    onChange={(e) => handleBookWidthChange(e.target.value)}
-                    className="w-full bg-[#141C2A] border border-[#233045] focus:border-emerald-500 rounded-lg pl-7 pr-16 py-1.5 text-xs font-mono text-white"
-                    placeholder="Width mm"
-                  />
-                  <span className="absolute right-2 top-2 text-[9px] font-mono text-slate-400">mm ({Number(bookWidth / 25.4).toFixed(2)}")</span>
-                </div>
-                <div className="relative">
-                  <span className="absolute left-2.5 top-2 text-[10px] font-mono text-slate-500">H:</span>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={bookHeight}
-                    onChange={(e) => handleBookHeightChange(e.target.value)}
-                    className="w-full bg-[#141C2A] border border-[#233045] focus:border-emerald-500 rounded-lg pl-7 pr-16 py-1.5 text-xs font-mono text-white"
-                    placeholder="Height mm"
-                  />
-                  <span className="absolute right-2 top-2 text-[9px] font-mono text-slate-400">mm ({Number(bookHeight / 25.4).toFixed(2)}")</span>
-                </div>
-              </div>
-              {bookPreset === 'CUSTOM' && (
-                <div className="mt-2 pt-2 border-t border-[#1E293B] flex items-center gap-1.5 flex-wrap">
-                  <span className="text-[9px] font-mono text-slate-500">Quick Trims:</span>
-                  {[
-                    { label: 'A5 (148×210)', w: 148, h: 210 },
-                    { label: 'US Trade 6×9"', w: 152.4, h: 228.6 },
-                    { label: 'Demy 8vo (138×216)', w: 138, h: 216 },
-                    { label: 'Square 210×210', w: 210, h: 210 }
-                  ].map(sz => (
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <span className="text-lg font-mono font-bold text-emerald-300">
+                        {maxPageSize.pageW_in}" × {maxPageSize.pageH_in}"
+                      </span>
+                      <span className="text-xs font-mono text-slate-400 ml-2">
+                        ({maxPageSize.pageW_mm} × {maxPageSize.pageH_mm} mm)
+                      </span>
+                    </div>
                     <button
-                      key={sz.label}
                       type="button"
                       onClick={() => {
-                        setBookWidth(sz.w);
-                        setBookHeight(sz.h);
+                        setBookWidth(maxPageSize.pageW_mm);
+                        setBookHeight(maxPageSize.pageH_mm);
+                        setBookPreset('MAX_FIT');
+                        setCustomBook(false);
                       }}
-                      className="px-1.5 py-0.5 rounded bg-[#141C2A] hover:bg-[#1E293B] text-emerald-300 text-[9px] font-mono border border-[#233045] transition-all"
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold font-mono text-xs transition-all cursor-pointer shadow flex items-center gap-1"
+                      title="Apply the calculated maximum page size for this signature and sheet"
                     >
-                      {sz.label}
+                      <Sparkles className="w-3 h-3 text-slate-950" />
+                      <span>Apply Max Size</span>
                     </button>
-                  ))}
+                  </div>
+
+                  <p className="text-[10px] font-mono text-slate-400 leading-tight">
+                    Includes all press allowances (2" on length, 1" on width) across {maxPageSize.cols} cols × {maxPageSize.rows} rows.
+                  </p>
                 </div>
-              )}
-            </div>
 
-            {/* Page Orientation & Rotation Selector */}
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-[11px] font-mono text-slate-400 flex items-center gap-1.5">
-                  <RotateCw className="w-3.5 h-3.5 text-cyan-400" />
-                  <span>Page Orientation & Rotation</span>
-                </label>
-                <span className="text-[10px] font-mono text-cyan-400 font-bold bg-cyan-950 px-1.5 py-0.5 rounded border border-cyan-800/60">
-                  {pageOrientation} ({pageRotation}°)
-                </span>
+                {/* Book Presets Dropdown */}
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-mono text-slate-400">Standard Book Trim Preset</label>
+                    <span className="text-[10px] font-mono text-emerald-400 font-semibold">
+                      {bookWidth} × {bookHeight} mm ({Number(bookWidth / 25.4).toFixed(2)}" × {Number(bookHeight / 25.4).toFixed(2)}")
+                    </span>
+                  </div>
+                  <select
+                    value={bookPreset}
+                    onChange={(e) => handleSelectBookPreset(e.target.value)}
+                    className="w-full bg-[#10141D] border border-[#233045] rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
+                  >
+                    {BOOK_PRESETS.map((p) => (
+                      <option key={p.name} value={p.name}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Custom Book Trim Dimensions */}
+                <div className={`p-2.5 rounded-xl border transition-all ${bookPreset === 'CUSTOM' ? 'bg-emerald-950/40 border-emerald-500/70 shadow-sm' : 'bg-[#10141D] border-[#233045]'
+                  }`}>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-[10px] font-mono text-slate-300 font-bold uppercase flex items-center gap-1.5">
+                      <span>Custom Trim Dimensions</span>
+                      {bookPreset === 'CUSTOM' && (
+                        <span className="text-[9px] px-1.5 py-0.2 rounded bg-emerald-500 text-black font-bold">Custom Active</span>
+                      )}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const temp = bookWidth;
+                        setBookWidth(bookHeight);
+                        setBookHeight(temp);
+                        setBookPreset('CUSTOM');
+                      }}
+                      className="text-[10px] font-mono text-emerald-400 hover:text-emerald-200 underline cursor-pointer"
+                      title="Swap Width and Height"
+                    >
+                      Swap W↔H
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="relative">
+                      <span className="absolute left-2.5 top-2 text-[10px] font-mono text-slate-500">W:</span>
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={bookWidth}
+                        onChange={(e) => handleBookWidthChange(e.target.value)}
+                        className="w-full bg-[#141C2A] border border-[#233045] focus:border-emerald-500 rounded-lg pl-7 pr-16 py-1.5 text-xs font-mono text-white"
+                        placeholder="Width mm"
+                      />
+                      <span className="absolute right-2 top-2 text-[9px] font-mono text-slate-400">mm ({Number(bookWidth / 25.4).toFixed(2)}")</span>
+                    </div>
+                    <div className="relative">
+                      <span className="absolute left-2.5 top-2 text-[10px] font-mono text-slate-500">H:</span>
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={bookHeight}
+                        onChange={(e) => handleBookHeightChange(e.target.value)}
+                        className="w-full bg-[#141C2A] border border-[#233045] focus:border-emerald-500 rounded-lg pl-7 pr-16 py-1.5 text-xs font-mono text-white"
+                        placeholder="Height mm"
+                      />
+                      <span className="absolute right-2 top-2 text-[9px] font-mono text-slate-400">mm ({Number(bookHeight / 25.4).toFixed(2)}")</span>
+                    </div>
+                  </div>
+                  {bookPreset === 'CUSTOM' && (
+                    <div className="mt-2 pt-2 border-t border-[#1E293B] flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[9px] font-mono text-slate-500">Quick Trims:</span>
+                      {[
+                        { label: 'A5 (148×210)', w: 148, h: 210 },
+                        { label: 'US Trade 6×9"', w: 152.4, h: 228.6 },
+                        { label: 'Demy 8vo (138×216)', w: 138, h: 216 },
+                        { label: 'Square 210×210', w: 210, h: 210 }
+                      ].map(sz => (
+                        <button
+                          key={sz.label}
+                          type="button"
+                          onClick={() => {
+                            setBookWidth(sz.w);
+                            setBookHeight(sz.h);
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-[#141C2A] hover:bg-[#1E293B] text-emerald-300 text-[9px] font-mono border border-[#233045] transition-all"
+                        >
+                          {sz.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Page Orientation & Rotation Selector */}
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-[11px] font-mono text-slate-400 flex items-center gap-1.5">
+                      <RotateCw className="w-3.5 h-3.5 text-cyan-400" />
+                      <span>Page Orientation & Rotation</span>
+                    </label>
+                    <span className="text-[10px] font-mono text-cyan-400 font-bold bg-cyan-950 px-1.5 py-0.5 rounded border border-cyan-800/60">
+                      {pageOrientation} ({pageRotation}°)
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-5 gap-1 font-mono text-xs">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectPageOrientation('AUTO', 0)}
+                      className={`py-1.5 px-1 rounded-lg border text-center transition-all cursor-pointer ${pageOrientation === 'AUTO' && pageRotation === 0
+                        ? 'bg-cyan-950/90 border-cyan-500 text-cyan-200 font-bold'
+                        : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
+                        }`}
+                      title="Auto preserves original page aspect ratio"
+                    >
+                      <div className="text-[9px] text-slate-500">AUTO</div>
+                      <div className="text-[10px] font-semibold">Aspect</div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleSelectPageOrientation('PORTRAIT', 0)}
+                      className={`py-1.5 px-1 rounded-lg border text-center transition-all cursor-pointer ${pageOrientation === 'PORTRAIT' && pageRotation === 0
+                        ? 'bg-cyan-950/90 border-cyan-500 text-cyan-200 font-bold'
+                        : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
+                        }`}
+                      title="Portrait 0° Upright"
+                    >
+                      <div className="text-[9px] text-slate-500">0°</div>
+                      <div className="text-[10px] font-semibold">Portrait</div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleSelectPageOrientation('LANDSCAPE', 90)}
+                      className={`py-1.5 px-1 rounded-lg border text-center transition-all cursor-pointer ${pageRotation === 90
+                        ? 'bg-cyan-950/90 border-cyan-500 text-cyan-200 font-bold'
+                        : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
+                        }`}
+                      title="Landscape 90° Clockwise"
+                    >
+                      <div className="text-[9px] text-slate-500">90° CW</div>
+                      <div className="text-[10px] font-semibold">Landscp</div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleSelectPageOrientation('PORTRAIT', 180)}
+                      className={`py-1.5 px-1 rounded-lg border text-center transition-all cursor-pointer ${pageRotation === 180
+                        ? 'bg-cyan-950/90 border-cyan-500 text-cyan-200 font-bold'
+                        : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
+                        }`}
+                      title="Inverted 180° Head-to-Head"
+                    >
+                      <div className="text-[9px] text-slate-500">180°</div>
+                      <div className="text-[10px] font-semibold">Invert</div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleSelectPageOrientation('LANDSCAPE', 270)}
+                      className={`py-1.5 px-1 rounded-lg border text-center transition-all cursor-pointer ${pageRotation === 270
+                        ? 'bg-cyan-950/90 border-cyan-500 text-cyan-200 font-bold'
+                        : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
+                        }`}
+                      title="Landscape 270° Counter-Clockwise"
+                    >
+                      <div className="text-[9px] text-slate-500">270° CCW</div>
+                      <div className="text-[10px] font-semibold">Turn</div>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live Prepress Fit Intelligence Card */}
+                <div className="p-3 rounded-xl bg-[#0D121B] border border-[#1E293B] space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-mono">
+                    <span className="text-slate-400">Grid Slot Capacity ({columns}×{rows}):</span>
+                    <span className="text-cyan-300 font-bold">
+                      {fitMetrics.slotW} × {fitMetrics.slotH} mm ({Number(fitMetrics.slotW / 25.4).toFixed(2)}" × {Number(fitMetrics.slotH / 25.4).toFixed(2)}")
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-mono">
+                    <span className="text-slate-400">Target Book Trim:</span>
+                    <span className="text-emerald-300 font-bold">
+                      {bookWidth} × {bookHeight} mm ({Number(bookWidth / 25.4).toFixed(2)}" × {Number(bookHeight / 25.4).toFixed(2)}")
+                    </span>
+                  </div>
+                  <div className={`pt-1 text-[10px] font-mono border-t border-[#1E293B] ${fitMetrics.fitsCleanly ? 'text-emerald-400' : 'text-amber-400'
+                    }`}>
+                    {fitMetrics.fitsCleanly
+                      ? `✓ Fits cleanly on press sheet (+${fitMetrics.deltaW}mm W, +${fitMetrics.deltaH}mm H margin allowance).`
+                      : `⚠️ Grid slot is smaller than book trim (${Math.abs(fitMetrics.deltaW)}mm W / ${Math.abs(fitMetrics.deltaH)}mm H). Prepress engine will scale content to fit.`}
+                  </div>
+                </div>
               </div>
 
-              <div className="grid grid-cols-5 gap-1 font-mono text-xs">
-                <button
-                  type="button"
-                  onClick={() => handleSelectPageOrientation('AUTO', 0)}
-                  className={`py-1.5 px-1 rounded-lg border text-center transition-all cursor-pointer ${pageOrientation === 'AUTO' && pageRotation === 0
-                      ? 'bg-cyan-950/90 border-cyan-500 text-cyan-200 font-bold'
-                      : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
-                    }`}
-                  title="Auto preserves original page aspect ratio"
-                >
-                  <div className="text-[9px] text-slate-500">AUTO</div>
-                  <div className="text-[10px] font-semibold">Aspect</div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleSelectPageOrientation('PORTRAIT', 0)}
-                  className={`py-1.5 px-1 rounded-lg border text-center transition-all cursor-pointer ${pageOrientation === 'PORTRAIT' && pageRotation === 0
-                      ? 'bg-cyan-950/90 border-cyan-500 text-cyan-200 font-bold'
-                      : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
-                    }`}
-                  title="Portrait 0° Upright"
-                >
-                  <div className="text-[9px] text-slate-500">0°</div>
-                  <div className="text-[10px] font-semibold">Portrait</div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleSelectPageOrientation('LANDSCAPE', 90)}
-                  className={`py-1.5 px-1 rounded-lg border text-center transition-all cursor-pointer ${pageRotation === 90
-                      ? 'bg-cyan-950/90 border-cyan-500 text-cyan-200 font-bold'
-                      : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
-                    }`}
-                  title="Landscape 90° Clockwise"
-                >
-                  <div className="text-[9px] text-slate-500">90° CW</div>
-                  <div className="text-[10px] font-semibold">Landscp</div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleSelectPageOrientation('PORTRAIT', 180)}
-                  className={`py-1.5 px-1 rounded-lg border text-center transition-all cursor-pointer ${pageRotation === 180
-                      ? 'bg-cyan-950/90 border-cyan-500 text-cyan-200 font-bold'
-                      : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
-                    }`}
-                  title="Inverted 180° Head-to-Head"
-                >
-                  <div className="text-[9px] text-slate-500">180°</div>
-                  <div className="text-[10px] font-semibold">Invert</div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleSelectPageOrientation('LANDSCAPE', 270)}
-                  className={`py-1.5 px-1 rounded-lg border text-center transition-all cursor-pointer ${pageRotation === 270
-                      ? 'bg-cyan-950/90 border-cyan-500 text-cyan-200 font-bold'
-                      : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
-                    }`}
-                  title="Landscape 270° Counter-Clockwise"
-                >
-                  <div className="text-[9px] text-slate-500">270° CCW</div>
-                  <div className="text-[10px] font-semibold">Turn</div>
-                </button>
-              </div>
-            </div>
-
-            {/* Live Prepress Fit Intelligence Card */}
-            <div className="p-3 rounded-xl bg-[#0D121B] border border-[#1E293B] space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] font-mono">
-                <span className="text-slate-400">Grid Slot Capacity ({columns}×{rows}):</span>
-                <span className="text-cyan-300 font-bold">
-                  {fitMetrics.slotW} × {fitMetrics.slotH} mm ({Number(fitMetrics.slotW / 25.4).toFixed(2)}" × {Number(fitMetrics.slotH / 25.4).toFixed(2)}")
-                </span>
-              </div>
-              <div className="flex items-center justify-between text-[11px] font-mono">
-                <span className="text-slate-400">Target Book Trim:</span>
-                <span className="text-emerald-300 font-bold">
-                  {bookWidth} × {bookHeight} mm ({Number(bookWidth / 25.4).toFixed(2)}" × {Number(bookHeight / 25.4).toFixed(2)}")
-                </span>
-              </div>
-              <div className={`pt-1 text-[10px] font-mono border-t border-[#1E293B] ${fitMetrics.fitsCleanly ? 'text-emerald-400' : 'text-amber-400'
-                }`}>
-                {fitMetrics.fitsCleanly
-                  ? `✓ Fits cleanly on press sheet (+${fitMetrics.deltaW}mm W, +${fitMetrics.deltaH}mm H margin allowance).`
-                  : `⚠️ Grid slot is smaller than book trim (${Math.abs(fitMetrics.deltaW)}mm W / ${Math.abs(fitMetrics.deltaH)}mm H). Prepress engine will scale content to fit.`}
-              </div>
-            </div>
-          </div>
-
-          {/* ─── 3. Margins & Machine Press Setup ──────────────────────────── */}
-          <div className="bg-[#141C2A] border border-[#233045] rounded-2xl p-4 shadow-xl space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Sliders className="w-4 h-4 text-cyan-400" />
-                <span className="text-xs font-mono font-bold text-cyan-300 uppercase tracking-wider">3. Margins & Press Setup</span>
-              </div>
-              <button
-                type="button"
-                onClick={handleToggleMarginsLinked}
-                className={`text-[10px] font-mono px-2 py-0.5 rounded border flex items-center gap-1 transition-all cursor-pointer ${
-                  marginsLinked
-                    ? 'bg-cyan-950/80 border-cyan-500 text-cyan-300 font-bold'
-                    : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
-                }`}
-                title={marginsLinked ? "All margins are synchronized" : "Margins adjust independently (individual mode)"}
-              >
-                {marginsLinked ? <Link2 className="w-3 h-3 text-cyan-400" /> : <Unlink className="w-3 h-3 text-amber-400" />}
-                <span>{marginsLinked ? 'Margins Linked' : 'Independent (Individual)'}</span>
-              </button>
-            </div>
-
-            {/* Individual 4-Sided Machine Margins Grid */}
-            <div className="grid grid-cols-2 gap-2.5">
-              {/* Top Margin */}
-              <div className="p-2.5 rounded-xl bg-[#10141D] border border-[#233045] space-y-1.5">
+              {/* ─── 3. Margins & Machine Press Setup ──────────────────────────── */}
+              <div className="bg-[#141C2A] border border-[#233045] rounded-2xl p-4 shadow-xl space-y-4">
                 <div className="flex items-center justify-between">
-                  <label className="text-[10px] font-mono text-slate-300 font-bold flex items-center gap-1">
-                    <MoveVertical className="w-3 h-3 text-cyan-400" />
-                    <span>Top (Lead / Gripper)</span>
-                  </label>
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-2">
+                    <Sliders className="w-4 h-4 text-cyan-400" />
+                    <span className="text-xs font-mono font-bold text-cyan-300 uppercase tracking-wider">3. Margins & Press Setup</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleMarginsLinked}
+                    className={`text-[10px] font-mono px-2 py-0.5 rounded border flex items-center gap-1 transition-all cursor-pointer ${marginsLinked
+                        ? 'bg-cyan-950/80 border-cyan-500 text-cyan-300 font-bold'
+                        : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
+                      }`}
+                    title={marginsLinked ? "All margins are synchronized" : "Margins adjust independently (individual mode)"}
+                  >
+                    {marginsLinked ? <Link2 className="w-3 h-3 text-cyan-400" /> : <Unlink className="w-3 h-3 text-amber-400" />}
+                    <span>{marginsLinked ? 'Margins Linked' : 'Independent (Individual)'}</span>
+                  </button>
+                </div>
+
+                {/* Individual 4-Sided Machine Margins Grid */}
+                <div className="grid grid-cols-2 gap-2.5">
+                  {/* Top Margin */}
+                  <div className="p-2.5 rounded-xl bg-[#10141D] border border-[#233045] space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[10px] font-mono text-slate-300 font-bold flex items-center gap-1">
+                        <MoveVertical className="w-3 h-3 text-cyan-400" />
+                        <span>Top (Lead / Gripper)</span>
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.5"
+                          value={marginTop}
+                          onChange={(e) => handleIndividualMarginChange('top', e.target.value)}
+                          className="w-12 bg-[#141C2A] border border-[#233045] focus:border-cyan-500 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                        />
+                        <span className="text-[9px] font-mono text-slate-500">mm</span>
+                      </div>
+                    </div>
                     <input
-                      type="number"
+                      type="range"
                       min="0"
-                      max="100"
-                      step="0.5"
+                      max="50"
                       value={marginTop}
                       onChange={(e) => handleIndividualMarginChange('top', e.target.value)}
-                      className="w-12 bg-[#141C2A] border border-[#233045] focus:border-cyan-500 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                      className="w-full accent-cyan-400"
                     />
-                    <span className="text-[9px] font-mono text-slate-500">mm</span>
                   </div>
-                </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="50"
-                  value={marginTop}
-                  onChange={(e) => handleIndividualMarginChange('top', e.target.value)}
-                  className="w-full accent-cyan-400"
-                />
-              </div>
 
-              {/* Bottom Margin */}
-              <div className="p-2.5 rounded-xl bg-[#10141D] border border-[#233045] space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-[10px] font-mono text-slate-300 font-bold flex items-center gap-1">
-                    <MoveVertical className="w-3 h-3 text-cyan-400" />
-                    <span>Bottom (Tail Edge)</span>
-                  </label>
-                  <div className="flex items-center gap-1">
+                  {/* Bottom Margin */}
+                  <div className="p-2.5 rounded-xl bg-[#10141D] border border-[#233045] space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[10px] font-mono text-slate-300 font-bold flex items-center gap-1">
+                        <MoveVertical className="w-3 h-3 text-cyan-400" />
+                        <span>Bottom (Tail Edge)</span>
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.5"
+                          value={marginBottom}
+                          onChange={(e) => handleIndividualMarginChange('bottom', e.target.value)}
+                          className="w-12 bg-[#141C2A] border border-[#233045] focus:border-cyan-500 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                        />
+                        <span className="text-[9px] font-mono text-slate-500">mm</span>
+                      </div>
+                    </div>
                     <input
-                      type="number"
+                      type="range"
                       min="0"
-                      max="100"
-                      step="0.5"
+                      max="50"
                       value={marginBottom}
                       onChange={(e) => handleIndividualMarginChange('bottom', e.target.value)}
-                      className="w-12 bg-[#141C2A] border border-[#233045] focus:border-cyan-500 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                      className="w-full accent-cyan-400"
                     />
-                    <span className="text-[9px] font-mono text-slate-500">mm</span>
                   </div>
-                </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="50"
-                  value={marginBottom}
-                  onChange={(e) => handleIndividualMarginChange('bottom', e.target.value)}
-                  className="w-full accent-cyan-400"
-                />
-              </div>
 
-              {/* Left Margin */}
-              <div className="p-2.5 rounded-xl bg-[#10141D] border border-[#233045] space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-[10px] font-mono text-slate-300 font-bold flex items-center gap-1">
-                    <MoveHorizontal className="w-3 h-3 text-cyan-400" />
-                    <span>Left (Side Guide 1)</span>
-                  </label>
-                  <div className="flex items-center gap-1">
+                  {/* Left Margin */}
+                  <div className="p-2.5 rounded-xl bg-[#10141D] border border-[#233045] space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[10px] font-mono text-slate-300 font-bold flex items-center gap-1">
+                        <MoveHorizontal className="w-3 h-3 text-cyan-400" />
+                        <span>Left (Side Guide 1)</span>
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.5"
+                          value={marginLeft}
+                          onChange={(e) => handleIndividualMarginChange('left', e.target.value)}
+                          className="w-12 bg-[#141C2A] border border-[#233045] focus:border-cyan-500 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                        />
+                        <span className="text-[9px] font-mono text-slate-500">mm</span>
+                      </div>
+                    </div>
                     <input
-                      type="number"
+                      type="range"
                       min="0"
-                      max="100"
-                      step="0.5"
+                      max="50"
                       value={marginLeft}
                       onChange={(e) => handleIndividualMarginChange('left', e.target.value)}
-                      className="w-12 bg-[#141C2A] border border-[#233045] focus:border-cyan-500 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                      className="w-full accent-cyan-400"
                     />
-                    <span className="text-[9px] font-mono text-slate-500">mm</span>
                   </div>
-                </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="50"
-                  value={marginLeft}
-                  onChange={(e) => handleIndividualMarginChange('left', e.target.value)}
-                  className="w-full accent-cyan-400"
-                />
-              </div>
 
-              {/* Right Margin */}
-              <div className="p-2.5 rounded-xl bg-[#10141D] border border-[#233045] space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-[10px] font-mono text-slate-300 font-bold flex items-center gap-1">
-                    <MoveHorizontal className="w-3 h-3 text-cyan-400" />
-                    <span>Right (Side Guide 2)</span>
-                  </label>
-                  <div className="flex items-center gap-1">
+                  {/* Right Margin */}
+                  <div className="p-2.5 rounded-xl bg-[#10141D] border border-[#233045] space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[10px] font-mono text-slate-300 font-bold flex items-center gap-1">
+                        <MoveHorizontal className="w-3 h-3 text-cyan-400" />
+                        <span>Right (Side Guide 2)</span>
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.5"
+                          value={marginRight}
+                          onChange={(e) => handleIndividualMarginChange('right', e.target.value)}
+                          className="w-12 bg-[#141C2A] border border-[#233045] focus:border-cyan-500 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                        />
+                        <span className="text-[9px] font-mono text-slate-500">mm</span>
+                      </div>
+                    </div>
                     <input
-                      type="number"
+                      type="range"
                       min="0"
-                      max="100"
-                      step="0.5"
+                      max="50"
                       value={marginRight}
                       onChange={(e) => handleIndividualMarginChange('right', e.target.value)}
-                      className="w-12 bg-[#141C2A] border border-[#233045] focus:border-cyan-500 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                      className="w-full accent-cyan-400"
                     />
-                    <span className="text-[9px] font-mono text-slate-500">mm</span>
                   </div>
                 </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="50"
-                  value={marginRight}
-                  onChange={(e) => handleIndividualMarginChange('right', e.target.value)}
-                  className="w-full accent-cyan-400"
-                />
-              </div>
-            </div>
 
-            {/* Quick Margin Setup Presets */}
-            <div className="pt-1 flex items-center gap-1.5 flex-wrap">
-              <span className="text-[9px] font-mono text-slate-500">Quick Margins:</span>
-              <button
-                type="button"
-                onClick={handleApplyQuarterInchSheetMargins}
-                className="text-[9px] font-mono px-2 py-0.5 rounded bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 font-bold border border-emerald-500/60 shadow-sm"
-                title="Apply 0.25 inch (6.35 mm) margin to all 4 sides"
-              >
-                0.25" All (6.35mm)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMarginTop(10);
-                  setMarginBottom(10);
-                  setMarginLeft(10);
-                  setMarginRight(10);
-                }}
-                className="text-[9px] font-mono px-2 py-0.5 rounded bg-[#10141D] hover:bg-[#1A2333] text-slate-300 border border-[#233045]"
-              >
-                Equal 10mm
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMarginTop(15);
-                  setMarginBottom(10);
-                  setMarginLeft(10);
-                  setMarginRight(10);
-                }}
-                className="text-[9px] font-mono px-2 py-0.5 rounded bg-[#10141D] hover:bg-[#1A2333] text-slate-300 border border-[#233045]"
-              >
-                Gripper 15mm (Lead)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMarginTop(12);
-                  setMarginBottom(12);
-                  setMarginLeft(12);
-                  setMarginRight(12);
-                }}
-                className="text-[9px] font-mono px-2 py-0.5 rounded bg-[#10141D] hover:bg-[#1A2333] text-cyan-300 border border-cyan-800/60"
-              >
-                Digital Safe 12mm
-              </button>
-            </div>
-
-            {/* Cut Spacing / Padding around each cut item (Gutters) */}
-            <div className="p-3 rounded-xl bg-[#0D121B] border border-cyan-800/40 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5">
-                  <Scissors className="w-3.5 h-3.5 text-cyan-400" />
-                  <span className="text-xs font-mono text-cyan-300 font-bold uppercase">
-                    Cut Spacing & Padding (Gutters)
-                  </span>
+                {/* Quick Margin Setup Presets */}
+                <div className="pt-1 flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[9px] font-mono text-slate-500">Quick Margins:</span>
+                  <button
+                    type="button"
+                    onClick={handleApplyQuarterInchSheetMargins}
+                    className="text-[9px] font-mono px-2 py-0.5 rounded bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 font-bold border border-emerald-500/60 shadow-sm"
+                    title="Apply 0.25 inch (6.35 mm) margin to all 4 sides"
+                  >
+                    0.25" All (6.35mm)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMarginTop(10);
+                      setMarginBottom(10);
+                      setMarginLeft(10);
+                      setMarginRight(10);
+                    }}
+                    className="text-[9px] font-mono px-2 py-0.5 rounded bg-[#10141D] hover:bg-[#1A2333] text-slate-300 border border-[#233045]"
+                  >
+                    Equal 10mm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMarginTop(15);
+                      setMarginBottom(10);
+                      setMarginLeft(10);
+                      setMarginRight(10);
+                    }}
+                    className="text-[9px] font-mono px-2 py-0.5 rounded bg-[#10141D] hover:bg-[#1A2333] text-slate-300 border border-[#233045]"
+                  >
+                    Gripper 15mm (Lead)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMarginTop(12);
+                      setMarginBottom(12);
+                      setMarginLeft(12);
+                      setMarginRight(12);
+                    }}
+                    className="text-[9px] font-mono px-2 py-0.5 rounded bg-[#10141D] hover:bg-[#1A2333] text-cyan-300 border border-cyan-800/60"
+                  >
+                    Digital Safe 12mm
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleToggleGuttersLinked}
-                  className={`flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded border transition-all cursor-pointer ${guttersLinked
-                      ? 'bg-cyan-950 border-cyan-600 text-cyan-300 font-bold'
-                      : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
-                    }`}
-                  title={guttersLinked ? 'Cut gaps are linked together' : 'Cut gaps are independent'}
-                >
-                  {guttersLinked ? <Link2 className="w-3 h-3 text-cyan-400" /> : <Unlink className="w-3 h-3 text-slate-500" />}
-                  <span>{guttersLinked ? 'Linked Gaps' : 'Independent'}</span>
-                </button>
-              </div>
 
-              <p className="text-[10px] text-slate-400 m-0">
-                Padding & gutter spacing between individual cuts on the {columns}×{rows} grid ({selectedLayout}PP signature / {columns * rows}-up press sheet).
-              </p>
+                {/* Cut Spacing / Padding around each cut item (Gutters) */}
+                <div className="p-3 rounded-xl bg-[#0D121B] border border-cyan-800/40 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5">
+                      <Scissors className="w-3.5 h-3.5 text-cyan-400" />
+                      <span className="text-xs font-mono text-cyan-300 font-bold uppercase">
+                        Cut Spacing & Padding (Gutters)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleToggleGuttersLinked}
+                      className={`flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded border transition-all cursor-pointer ${guttersLinked
+                        ? 'bg-cyan-950 border-cyan-600 text-cyan-300 font-bold'
+                        : 'bg-[#10141D] border-[#233045] text-slate-400 hover:text-white'
+                        }`}
+                      title={guttersLinked ? 'Cut gaps are linked together' : 'Cut gaps are independent'}
+                    >
+                      {guttersLinked ? <Link2 className="w-3 h-3 text-cyan-400" /> : <Unlink className="w-3 h-3 text-slate-500" />}
+                      <span>{guttersLinked ? 'Linked Gaps' : 'Independent'}</span>
+                    </button>
+                  </div>
 
-              {/* Horizontal Gutter (Column Cut Gap) */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-mono text-slate-300 flex items-center gap-1">
-                    <MoveHorizontal className="w-3 h-3 text-cyan-400" />
-                    <span>Horizontal Cut Gap (Cols):</span>
-                  </span>
-                  <div className="flex items-center gap-1">
+                  <p className="text-[10px] text-slate-400 m-0">
+                    Padding & gutter spacing between individual cuts on the {columns}×{rows} grid ({selectedLayout}PP signature / {columns * rows}-up press sheet).
+                  </p>
+
+                  {/* Horizontal Gutter (Column Cut Gap) */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-mono text-slate-300 flex items-center gap-1">
+                        <MoveHorizontal className="w-3 h-3 text-cyan-400" />
+                        <span>Horizontal Cut Gap (Cols):</span>
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          step="0.5"
+                          min="0"
+                          max="40"
+                          value={gutterX}
+                          onChange={(e) => handleGutterXChange(e.target.value)}
+                          className="w-14 bg-[#141C2A] border border-[#233045] focus:border-cyan-500 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                        />
+                        <span className="text-[10px] font-mono text-slate-500">mm</span>
+                      </div>
+                    </div>
                     <input
-                      type="number"
-                      step="0.5"
+                      type="range"
                       min="0"
-                      max="40"
+                      max="25"
+                      step="0.5"
                       value={gutterX}
                       onChange={(e) => handleGutterXChange(e.target.value)}
-                      className="w-14 bg-[#141C2A] border border-[#233045] focus:border-cyan-500 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                      className="w-full accent-cyan-400"
                     />
-                    <span className="text-[10px] font-mono text-slate-500">mm</span>
                   </div>
-                </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="25"
-                  step="0.5"
-                  value={gutterX}
-                  onChange={(e) => handleGutterXChange(e.target.value)}
-                  className="w-full accent-cyan-400"
-                />
-              </div>
 
-              {/* Vertical Gutter (Row Cut Gap) */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-mono text-slate-300 flex items-center gap-1">
-                    <MoveVertical className="w-3 h-3 text-cyan-400" />
-                    <span>Vertical Cut Gap (Rows / Spine):</span>
-                  </span>
-                  <div className="flex items-center gap-1">
+                  {/* Vertical Gutter (Row Cut Gap) */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-mono text-slate-300 flex items-center gap-1">
+                        <MoveVertical className="w-3 h-3 text-cyan-400" />
+                        <span>Vertical Cut Gap (Rows / Spine):</span>
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          step="0.5"
+                          min="0"
+                          max="40"
+                          value={gutterY}
+                          onChange={(e) => handleGutterYChange(e.target.value)}
+                          className="w-14 bg-[#141C2A] border border-[#233045] focus:border-cyan-500 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                        />
+                        <span className="text-[10px] font-mono text-slate-500">mm</span>
+                      </div>
+                    </div>
                     <input
-                      type="number"
-                      step="0.5"
+                      type="range"
                       min="0"
-                      max="40"
+                      max="25"
+                      step="0.5"
                       value={gutterY}
                       onChange={(e) => handleGutterYChange(e.target.value)}
-                      className="w-14 bg-[#141C2A] border border-[#233045] focus:border-cyan-500 rounded px-1.5 py-0.5 text-xs font-mono text-white text-right"
+                      className="w-full accent-cyan-400"
                     />
-                    <span className="text-[10px] font-mono text-slate-500">mm</span>
+                  </div>
+
+                  {/* Quick Gutter Presets */}
+                  <div className="pt-1.5 border-t border-[#1E293B] flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[9px] font-mono text-slate-500">Gap Presets:</span>
+                    {[
+                      { label: '0 mm (Butt Cut)', val: 0 },
+                      { label: '3 mm (Double Cut)', val: 3 },
+                      { label: '4 mm (Standard)', val: 4 },
+                      { label: '6 mm', val: 6 },
+                      { label: '10 mm', val: 10 }
+                    ].map(p => (
+                      <button
+                        key={p.label}
+                        type="button"
+                        onClick={() => handleQuickGutterPreset(p.val)}
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-mono transition-all cursor-pointer ${gutterX === p.val && gutterY === p.val
+                          ? 'bg-cyan-500 text-black font-bold'
+                          : 'bg-[#141C2A] text-slate-400 hover:text-white border border-[#233045]'
+                          }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="25"
-                  step="0.5"
-                  value={gutterY}
-                  onChange={(e) => handleGutterYChange(e.target.value)}
-                  className="w-full accent-cyan-400"
-                />
-              </div>
 
-              {/* Quick Gutter Presets */}
-              <div className="pt-1.5 border-t border-[#1E293B] flex items-center gap-1.5 flex-wrap">
-                <span className="text-[9px] font-mono text-slate-500">Gap Presets:</span>
-                {[
-                  { label: '0 mm (Butt Cut)', val: 0 },
-                  { label: '3 mm (Double Cut)', val: 3 },
-                  { label: '4 mm (Standard)', val: 4 },
-                  { label: '6 mm', val: 6 },
-                  { label: '10 mm', val: 10 }
-                ].map(p => (
-                  <button
-                    key={p.label}
-                    type="button"
-                    onClick={() => handleQuickGutterPreset(p.val)}
-                    className={`px-1.5 py-0.5 rounded text-[9px] font-mono transition-all cursor-pointer ${gutterX === p.val && gutterY === p.val
-                        ? 'bg-cyan-500 text-black font-bold'
-                        : 'bg-[#141C2A] text-slate-400 hover:text-white border border-[#233045]'
-                      }`}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
+                {/* Bleed & Work Style */}
+                <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[#1E293B]">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[11px] font-mono text-slate-400">Bleed (Trim Box)</span>
+                      <span className="text-[11px] font-mono text-cyan-300 font-bold">{bleedTop} mm</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="10"
+                      value={bleedTop}
+                      onChange={(e) => handleSetBleed('all', e.target.value)}
+                      className="w-full accent-cyan-400"
+                    />
+                  </div>
 
-            {/* Bleed & Work Style */}
-            <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[#1E293B]">
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <span className="text-[11px] font-mono text-slate-400">Bleed (Trim Box)</span>
-                  <span className="text-[11px] font-mono text-cyan-300 font-bold">{bleedTop} mm</span>
+                  <div>
+                    <label className="text-[11px] font-mono text-slate-400 block mb-1">Work Style</label>
+                    <select
+                      value={workStyle}
+                      onChange={(e) => setWorkStyle(e.target.value)}
+                      className="w-full bg-[#10141D] border border-[#233045] rounded-lg px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-cyan-500"
+                    >
+                      {WORK_STYLES.map((ws) => (
+                        <option key={ws.value} value={ws.value}>{ws.label}</option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="10"
-                  value={bleedTop}
-                  onChange={(e) => handleSetBleed('all', e.target.value)}
-                  className="w-full accent-cyan-400"
-                />
               </div>
-
-              <div>
-                <label className="text-[11px] font-mono text-slate-400 block mb-1">Work Style</label>
-                <select
-                  value={workStyle}
-                  onChange={(e) => setWorkStyle(e.target.value)}
-                  className="w-full bg-[#10141D] border border-[#233045] rounded-lg px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-cyan-500"
-                >
-                  {WORK_STYLES.map((ws) => (
-                    <option key={ws.value} value={ws.value}>{ws.label}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-          </div>
             </>
           )}
         </div>
@@ -5333,8 +5458,8 @@ export default function ImpositionSection({
                   type="button"
                   onClick={() => setShowCameraOptions(!showCameraOptions)}
                   className={`text-[10px] font-mono px-2 py-0.5 rounded border transition-all flex items-center gap-1 cursor-pointer ${showCameraOptions
-                      ? 'bg-cyan-500 text-black font-bold border-cyan-400'
-                      : 'glass-card border-cyan-700/60 text-cyan-300 hover:text-white'
+                    ? 'bg-cyan-500 text-black font-bold border-cyan-400'
+                    : 'glass-card border-cyan-700/60 text-cyan-300 hover:text-white'
                     }`}
                   title="Configure Camera Marks"
                 >
@@ -5466,8 +5591,8 @@ export default function ImpositionSection({
                         type="button"
                         onClick={() => setCameraMarkRadius(sz.val)}
                         className={`px-2 py-0.5 rounded text-[9px] font-mono transition-all border cursor-pointer ${cameraMarkRadius === sz.val
-                            ? 'bg-cyan-500 text-black font-bold border-cyan-400'
-                            : 'glass-card text-slate-400 hover:text-white border-white/5'
+                          ? 'bg-cyan-500 text-black font-bold border-cyan-400'
+                          : 'glass-card text-slate-400 hover:text-white border-white/5'
                           }`}
                       >
                         {sz.label}
@@ -5484,8 +5609,8 @@ export default function ImpositionSection({
                       type="button"
                       onClick={() => setCameraMarkPositions('CORNERS_AND_EDGES')}
                       className={`p-1.5 rounded-lg text-left transition-all border cursor-pointer ${cameraMarkPositions === 'CORNERS_AND_EDGES'
-                          ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200 font-bold'
-                          : 'glass-card border-white/5 text-slate-400 hover:text-white'
+                        ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200 font-bold'
+                        : 'glass-card border-white/5 text-slate-400 hover:text-white'
                         }`}
                     >
                       <div className="text-[10px] font-mono">4 Corners + Edges</div>
@@ -5495,8 +5620,8 @@ export default function ImpositionSection({
                       type="button"
                       onClick={() => setCameraMarkPositions('CORNERS')}
                       className={`p-1.5 rounded-lg text-left transition-all border cursor-pointer ${cameraMarkPositions === 'CORNERS'
-                          ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200 font-bold'
-                          : 'glass-card border-white/5 text-slate-400 hover:text-white'
+                        ? 'bg-cyan-950/80 border-cyan-500 text-cyan-200 font-bold'
+                        : 'glass-card border-white/5 text-slate-400 hover:text-white'
                         }`}
                     >
                       <div className="text-[10px] font-mono">Corners Only</div>
@@ -5619,12 +5744,12 @@ export default function ImpositionSection({
             onClick={handleRunImposition}
             disabled={imposing}
             className={`w-full py-3.5 px-4 rounded-2xl font-bold font-mono text-xs tracking-wider uppercase transition-all shadow-xl flex items-center justify-center gap-2 cursor-pointer ${partMode === 'COVER'
-                ? 'bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-white shadow-amber-500/20'
-                : hasManualDrag
-                  ? 'bg-gradient-to-r from-amber-500 via-orange-600 to-amber-600 hover:from-amber-400 hover:to-orange-500 text-white shadow-amber-500/30'
-                  : partMode === 'BOX'
-                    ? 'bg-gradient-to-r from-emerald-500 via-teal-600 to-cyan-600 hover:from-emerald-400 hover:to-teal-500 text-white shadow-emerald-500/30'
-                    : 'bg-gradient-to-r from-cyan-500 via-blue-600 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white shadow-cyan-500/30 glass-glow-cyan'
+              ? 'bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-white shadow-amber-500/20'
+              : hasManualDrag
+                ? 'bg-gradient-to-r from-amber-500 via-orange-600 to-amber-600 hover:from-amber-400 hover:to-orange-500 text-white shadow-amber-500/30'
+                : partMode === 'BOX'
+                  ? 'bg-gradient-to-r from-emerald-500 via-teal-600 to-cyan-600 hover:from-emerald-400 hover:to-teal-500 text-white shadow-emerald-500/30'
+                  : 'bg-gradient-to-r from-cyan-500 via-blue-600 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white shadow-cyan-500/30 glass-glow-cyan'
               } disabled:opacity-50 disabled:pointer-events-none`}
           >
             {imposing ? (

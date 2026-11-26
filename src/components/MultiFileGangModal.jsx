@@ -210,42 +210,79 @@ export default function MultiFileGangModal({
     return list;
   }, [files]);
 
+  // ─── Helper: Find Optimal Per-Item Rotations (0° vs 90°) for Tightest Pack ─
+  const findBestRotationsForGrid = (items, gap, targetPW = Infinity, targetPH = Infinity) => {
+    const n = items.length;
+    if (n === 0) return { rots: [], totalW: 0, totalH: 0, fits: false };
+    const limit = n <= 6 ? (1 << n) : 2; // Exhaustive 2^N for up to 6 ups; 0° vs all-90° for >6
+    let best = null;
+
+    for (let mask = 0; mask < limit; mask++) {
+      const rots = items.map((_, i) => (n <= 6 ? ((mask & (1 << i)) ? 90 : 0) : (mask === 1 ? 90 : 0)));
+      const dims = items.map((it, i) => {
+        const w0 = it.widthMM || 298;
+        const h0 = it.heightMM || 234;
+        return rots[i] === 90 ? { w: h0, h: w0 } : { w: w0, h: h0 };
+      });
+
+      // Evaluate 2-column grid (if n >= 3) or 2x1 / 1x2
+      const candidates = [];
+      if (n >= 3) {
+        const numCols = 2;
+        const numRows = Math.ceil(n / numCols);
+        let col0W = 0, col1W = 0;
+        dims.forEach((d, i) => {
+          if (i % 2 === 0) col0W = Math.max(col0W, d.w);
+          else col1W = Math.max(col1W, d.w);
+        });
+        const rowHeights = [];
+        for (let r = 0; r < numRows; r++) {
+          rowHeights.push(Math.max(dims[r * 2]?.h || 0, dims[r * 2 + 1]?.h || 0));
+        }
+        const gW = col0W + gap + col1W;
+        const gH = rowHeights.reduce((s, h) => s + h, 0) + (numRows - 1) * gap;
+        candidates.push({ mode: 'GRID_2COL', totalW: gW, totalH: gH });
+      }
+      // Side-by-side
+      const sW = dims.reduce((s, d) => s + d.w, 0) + (n - 1) * gap;
+      const sH = Math.max(...dims.map(d => d.h));
+      candidates.push({ mode: 'SIDE_BY_SIDE', totalW: sW, totalH: sH });
+      // Stacked
+      const stW = Math.max(...dims.map(d => d.w));
+      const stH = dims.reduce((s, d) => s + d.h, 0) + (n - 1) * gap;
+      candidates.push({ mode: 'STACKED', totalW: stW, totalH: stH });
+
+      for (const c of candidates) {
+        const fits = c.totalW <= targetPW + 0.2 && c.totalH <= targetPH + 0.2;
+        const area = c.totalW * c.totalH;
+        const rotCount = rots.filter(r => r !== 0).length;
+        if (
+          !best ||
+          (fits && !best.fits) ||
+          (fits === best.fits && (
+            Math.abs(area - best.area) > 50
+              ? area < best.area
+              : rotCount < best.rotCount
+          ))
+        ) {
+          best = { ...c, rots, area, fits, rotCount };
+        }
+      }
+    }
+    return best;
+  };
+
   // ─── Automated Sheet Utility Maximizer Algorithm ───────────────────────────
-  // Evaluates all standard press sheet sizes against the 2-4 uploaded files.
-  // Prioritizes sheets that fit all files, choosing highest paper efficiency.
+  // Evaluates all standard press sheet sizes against the 2-4 uploaded files
+  // including automatic 0°/90° carton rotation to find the tightest zero-overflow fit.
   const presetEvaluations = useMemo(() => {
     if (!expandedItems || expandedItems.length === 0) return [];
     const n = expandedItems.length;
 
-    // Dimensions for 2-column grid
-    const numCols = 2;
-    const numRows = Math.ceil(n / numCols);
-    let col0W = 0, col1W = 0;
-    expandedItems.forEach((it, i) => {
-      if (i % 2 === 0) col0W = Math.max(col0W, it.widthMM || 298);
-      else col1W = Math.max(col1W, it.widthMM || 298);
-    });
-    const rowHeights = [];
-    for (let r = 0; r < numRows; r++) {
-      const itemA = expandedItems[r * 2];
-      const itemB = expandedItems[r * 2 + 1];
-      rowHeights.push(Math.max(itemA?.heightMM || 0, itemB?.heightMM || 0));
-    }
-    const gridW = col0W + gapMM + col1W;
-    const gridH = rowHeights.reduce((s, h) => s + h, 0) + (numRows - 1) * gapMM;
-
-    // Dimensions for side-by-side
-    const sideW = expandedItems.reduce((s, f) => s + (f.widthMM || 298), 0) + (n - 1) * gapMM;
-    const sideH = Math.max(...expandedItems.map(f => f.heightMM || 234));
-
-    // Dimensions for stacked
-    const stackW = Math.max(...expandedItems.map(f => f.widthMM || 298));
-    const stackH = expandedItems.reduce((s, f) => s + (f.heightMM || 234), 0) + (n - 1) * gapMM;
-
-    const autoFitContentW = n >= 3 ? gridW : sideW;
-    const autoFitContentH = n >= 3 ? gridH : sideH;
-    const autoFitW = Math.round((autoFitContentW + marginMM * 2) * 10) / 10;
-    const autoFitH = Math.round((autoFitContentH + marginMM * 2) * 10) / 10;
+    // Tightest possible bounding box across all 0°/90° rotation combinations
+    const tightest = findBestRotationsForGrid(expandedItems, gapMM);
+    const autoFitW = Math.round(((tightest?.totalW || 600) + marginMM * 2) * 10) / 10;
+    const autoFitH = Math.round(((tightest?.totalH || 450) + marginMM * 2) * 10) / 10;
 
     const totalUsedArea = expandedItems.reduce((s, f) => s + ((f.widthMM || 298) * (f.heightMM || 234)), 0);
 
@@ -279,12 +316,8 @@ export default function MultiFileGangModal({
         for (const orient of orientations) {
           const pw = orient.w - marginMM * 2;
           const ph = orient.h - marginMM * 2;
-
-          const fitsGrid = (n >= 3) ? (gridW <= pw && gridH <= ph) : false;
-          const fitsSide = sideW <= pw && sideH <= ph;
-          const fitsStack = stackW <= pw && stackH <= ph;
-
-          if (fitsGrid || fitsSide || fitsStack) {
+          const check = findBestRotationsForGrid(expandedItems, gapMM, pw, ph);
+          if (check && check.fits) {
             fitsAll = true;
             chosenW = orient.w;
             chosenH = orient.h;
@@ -295,7 +328,7 @@ export default function MultiFileGangModal({
 
       const sheetArea = chosenW * chosenH;
       const utilityPct = preset.name === 'Auto-Fit Sheet'
-        ? 93.5
+        ? Math.min(98.5, Math.round((totalUsedArea / sheetArea) * 1000) / 10)
         : Math.min(99.0, Math.round((totalUsedArea / sheetArea) * 1000) / 10);
       const wastePct = Math.round((100 - utilityPct) * 10) / 10;
 
@@ -317,12 +350,12 @@ export default function MultiFileGangModal({
       if (a.fitsAll && !b.fitsAll) return -1;
       if (!a.fitsAll && b.fitsAll) return 1;
       if (a.fitsAll && b.fitsAll) {
-        // If a standard preset fits, prefer standard preset over Auto-Fit
-        if (a.name === 'Auto-Fit Sheet' && b.name !== 'Auto-Fit Sheet' && b.fitsAll) return 1;
-        if (b.name === 'Auto-Fit Sheet' && a.name !== 'Auto-Fit Sheet' && a.fitsAll) return -1;
+        // Prefer Auto-Fit Sheet (zero leftover whitespace) or highest paper efficiency
         if (Math.abs(b.utilityPct - a.utilityPct) > 0.5) {
           return b.utilityPct - a.utilityPct;
         }
+        if (a.name === 'Auto-Fit Sheet' && b.name !== 'Auto-Fit Sheet') return -1;
+        if (b.name === 'Auto-Fit Sheet' && a.name !== 'Auto-Fit Sheet') return 1;
         return a.sheetArea - b.sheetArea;
       }
       return b.utilityPct - a.utilityPct;
@@ -503,9 +536,109 @@ export default function MultiFileGangModal({
       positions: stackPositions
     });
 
-    // Determine Best Topology automatically
+    // Determine Best Topology automatically (checking 0°/90° auto-rotation if needed or tighter)
     const fitting = list.filter(t => t.fits);
-    const best = fitting.length > 0 ? fitting[0] : list[0];
+    let best = fitting.length > 0 ? fitting[0] : list[0];
+
+    const autoRot = findBestRotationsForGrid(expandedItems, gapMM, pw, ph);
+    if (autoRot && (!best?.fits || (autoRot.fits && autoRot.rotCount > 0 && autoRot.area < (best.totalW * best.totalH) * 0.92))) {
+      const rDims = expandedItems.map((it, i) => {
+        const w0 = it.widthMM || 298;
+        const h0 = it.heightMM || 234;
+        const r = autoRot.rots[i] || 0;
+        return r === 90 ? { w: h0, h: w0, rot: 90 } : { w: w0, h: h0, rot: 0 };
+      });
+      let positions = [];
+      let cols = 2, rows = Math.ceil(n / 2);
+
+      if (autoRot.mode === 'GRID_2COL' && n >= 3) {
+        let c0W = 0, c1W = 0;
+        rDims.forEach((d, i) => {
+          if (i % 2 === 0) c0W = Math.max(c0W, d.w);
+          else c1W = Math.max(c1W, d.w);
+        });
+        const rHeights = [];
+        for (let r = 0; r < rows; r++) {
+          rHeights.push(Math.max(rDims[r * 2]?.h || 0, rDims[r * 2 + 1]?.h || 0));
+        }
+        const gSX = marginMM + Math.max(0, (pw - autoRot.totalW) / 2);
+        const gSY = marginMM + Math.max(0, (ph - autoRot.totalH) / 2);
+        positions = expandedItems.map((it, i) => {
+          const col = i % 2;
+          const row = Math.floor(i / 2);
+          let yOff = gSY;
+          for (let r = 0; r < row; r++) yOff += rHeights[r] + gapMM;
+          const x = col === 0 ? gSX : gSX + c0W + gapMM;
+          return {
+            idx: i,
+            fileIndex: it.fileIndex,
+            fileName: it.name,
+            upSubIndex: it.upSubIndex,
+            sourcePageNumber: it.sourcePageNumber,
+            color: it.color,
+            x: Math.round(x * 10) / 10,
+            y: Math.round(yOff * 10) / 10,
+            w: it.widthMM || 298,
+            h: it.heightMM || 234,
+            rot: rDims[i].rot
+          };
+        });
+      } else if (autoRot.mode === 'SIDE_BY_SIDE') {
+        cols = n; rows = 1;
+        let cx = marginMM + Math.max(0, (pw - autoRot.totalW) / 2);
+        const sy = marginMM + Math.max(0, (ph - autoRot.totalH) / 2);
+        positions = expandedItems.map((it, i) => {
+          const pos = {
+            idx: i,
+            fileIndex: it.fileIndex,
+            fileName: it.name,
+            upSubIndex: it.upSubIndex,
+            sourcePageNumber: it.sourcePageNumber,
+            color: it.color,
+            x: Math.round(cx * 10) / 10,
+            y: Math.round((sy + (autoRot.totalH - rDims[i].h) / 2) * 10) / 10,
+            w: it.widthMM || 298,
+            h: it.heightMM || 234,
+            rot: rDims[i].rot
+          };
+          cx += rDims[i].w + gapMM;
+          return pos;
+        });
+      } else {
+        cols = 1; rows = n;
+        let cy = marginMM + Math.max(0, (ph - autoRot.totalH) / 2);
+        const sx = marginMM + Math.max(0, (pw - autoRot.totalW) / 2);
+        positions = expandedItems.map((it, i) => {
+          const pos = {
+            idx: i,
+            fileIndex: it.fileIndex,
+            fileName: it.name,
+            upSubIndex: it.upSubIndex,
+            sourcePageNumber: it.sourcePageNumber,
+            color: it.color,
+            x: Math.round((sx + (autoRot.totalW - rDims[i].w) / 2) * 10) / 10,
+            y: Math.round(cy * 10) / 10,
+            w: it.widthMM || 298,
+            h: it.heightMM || 234,
+            rot: rDims[i].rot
+          };
+          cy += rDims[i].h + gapMM;
+          return pos;
+        });
+      }
+
+      best = {
+        id: 'AUTO_ROTATED_BEST',
+        name: '✨ Auto-Best (Smart Rotated)',
+        desc: `Optimal ${cols}×${rows} placement with auto 90° rotation`,
+        cols,
+        rows,
+        fits: autoRot.fits,
+        totalW: autoRot.totalW,
+        totalH: autoRot.totalH,
+        positions
+      };
+    }
 
     return {
       best,
@@ -627,18 +760,31 @@ export default function MultiFileGangModal({
     });
   };
 
+  const getCellVisualRect = (pos, idx) => {
+    const off = gangUpOffsets[idx] || { x: 0, y: 0 };
+    const rot = gangRotations[idx] !== undefined ? gangRotations[idx] : (pos.rot || 0);
+    const isRot90 = (rot === 90 || rot === 270);
+    const w = isRot90 ? pos.h : pos.w;
+    const h = isRot90 ? pos.w : pos.h;
+    return {
+      x: pos.x + (off.x || 0),
+      y: pos.y + (off.y || 0),
+      w,
+      h,
+      rot
+    };
+  };
+
   // 1-Click Center the entire placed group on the press sheet
   const handleCenterOnSheet = () => {
     if (!activePositions || activePositions.length === 0) return;
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     activePositions.forEach((pos, idx) => {
-      const off = gangUpOffsets[idx] || { x: 0, y: 0 };
-      const curX = pos.x + (off.x || 0);
-      const curY = pos.y + (off.y || 0);
-      if (curX < minX) minX = curX;
-      if (curX + pos.w > maxX) maxX = curX + pos.w;
-      if (curY < minY) minY = curY;
-      if (curY + pos.h > maxY) maxY = curY + pos.h;
+      const r = getCellVisualRect(pos, idx);
+      if (r.x < minX) minX = r.x;
+      if (r.x + r.w > maxX) maxX = r.x + r.w;
+      if (r.y < minY) minY = r.y;
+      if (r.y + r.h > maxY) maxY = r.y + r.h;
     });
 
     const groupW = maxX - minX;
@@ -667,32 +813,20 @@ export default function MultiFileGangModal({
     const overlaps = [];
     for (let i = 0; i < activePositions.length; i++) {
       for (let j = i + 1; j < activePositions.length; j++) {
-        const posA = activePositions[i];
-        const posB = activePositions[j];
-        const offA = gangUpOffsets[i] || { x: 0, y: 0 };
-        const offB = gangUpOffsets[j] || { x: 0, y: 0 };
-
-        const x1 = posA.x + (offA.x || 0);
-        const y1 = posA.y + (offA.y || 0);
-        const w1 = posA.w;
-        const h1 = posA.h;
-
-        const x2 = posB.x + (offB.x || 0);
-        const y2 = posB.y + (offB.y || 0);
-        const w2 = posB.w;
-        const h2 = posB.h;
+        const rA = getCellVisualRect(activePositions[i], i);
+        const rB = getCellVisualRect(activePositions[j], j);
 
         // Two boxes collide if they overlap with less than 0.5mm clearance
-        const collides = (x1 < x2 + w2 - 0.5) && (x1 + w1 - 0.5 > x2) &&
-                         (y1 < y2 + h2 - 0.5) && (y1 + h1 - 0.5 > y2);
+        const collides = (rA.x < rB.x + rB.w - 0.5) && (rA.x + rA.w - 0.5 > rB.x) &&
+                         (rA.y < rB.y + rB.h - 0.5) && (rA.y + rA.h - 0.5 > rB.y);
 
         if (collides) {
-          overlaps.push({ i, j, nameA: posA.fileName, nameB: posB.fileName });
+          overlaps.push({ i, j, nameA: activePositions[i].fileName, nameB: activePositions[j].fileName });
         }
       }
     }
     return overlaps;
-  }, [activePositions, gangUpOffsets]);
+  }, [activePositions, gangUpOffsets, gangRotations]);
 
   // Production Yield Metrics
   const productionYield = useMemo(() => {
@@ -766,13 +900,11 @@ export default function MultiFileGangModal({
     let maxY = currentSheet.height;
 
     activePositions.forEach((pos, idx) => {
-      const indOff = gangUpOffsets[idx] || { x: 0, y: 0 };
-      const curX = pos.x + (indOff.x || 0);
-      const curY = pos.y + (indOff.y || 0);
-      if (curX < minX) minX = curX;
-      if (curY < minY) minY = curY;
-      if (curX + pos.w > maxX) maxX = curX + pos.w;
-      if (curY + pos.h > maxY) maxY = curY + pos.h;
+      const r = getCellVisualRect(pos, idx);
+      if (r.x < minX) minX = r.x;
+      if (r.y < minY) minY = r.y;
+      if (r.x + r.w > maxX) maxX = r.x + r.w;
+      if (r.y + r.h > maxY) maxY = r.y + r.h;
     });
 
     const pad = 30; // 30 mm visual clearance around the press sheet and all items
@@ -782,7 +914,7 @@ export default function MultiFileGangModal({
     const vbH = Math.ceil(maxY - minY + pad * 2);
 
     return { vbX, vbY, vbW, vbH };
-  }, [currentSheet, activePositions, gangUpOffsets]);
+  }, [currentSheet, activePositions, gangUpOffsets, gangRotations]);
 
   // ─── Seamless Global Dragging with Magnetic Snapping ─────────────────────
   useEffect(() => {
@@ -1562,12 +1694,19 @@ export default function MultiFileGangModal({
                     const indOff = gangUpOffsets[idx] || { x: 0, y: 0 };
                     const indRot = gangRotations[idx] !== undefined ? gangRotations[idx] : (pos.rot || 0);
 
-                    const cellW = pos.w;
-                    const cellH = pos.h;
-                    const cellX = pos.x + (indOff.x || 0);
-                    const cellY = pos.y + (indOff.y || 0);
-                    const cx = cellX + cellW / 2;
-                    const cy = cellY + cellH / 2;
+                    const rawW = pos.w;
+                    const rawH = pos.h;
+                    const isVisRot = (indRot === 90 || indRot === 270);
+                    const visW = isVisRot ? rawH : rawW;
+                    const visH = isVisRot ? rawW : rawH;
+                    const visX = pos.x + (indOff.x || 0);
+                    const visY = pos.y + (indOff.y || 0);
+                    const cx = visX + visW / 2;
+                    const cy = visY + visH / 2;
+                    const cellW = rawW;
+                    const cellH = rawH;
+                    const cellX = cx - rawW / 2;
+                    const cellY = cy - rawH / 2;
                     const isCellDragging = draggingGangCell?.idx === idx;
                     const isCellColliding = overlapAnalysis.some(o => o.i === idx || o.j === idx);
 

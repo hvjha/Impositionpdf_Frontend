@@ -823,8 +823,10 @@ export default function SheetPreview({
         let shiftX = 0;
         let shiftY = 0;
         if (rot === 180) {
-          shiftX = parseFloat(boxParams?.interlockShiftX || 0);
-          shiftY = parseFloat(boxParams?.interlockShiftY || 0);
+          const rawSX = parseFloat(boxParams?.interlockShiftX || 0);
+          const rawSY = parseFloat(boxParams?.interlockShiftY || 0);
+          shiftX = isInch ? rawSX * 25.4 : rawSX;
+          shiftY = isInch ? rawSY * 25.4 : rawSY;
         }
 
         // Individual up offset (liveDragOffset takes priority for real-time 60fps movement while dragging)
