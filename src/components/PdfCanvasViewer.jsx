@@ -22,7 +22,7 @@ if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
   pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
 }
 
-export default function PdfCanvasViewer({ jobId, outputFileId, activeJob, onReset }) {
+export default function PdfCanvasViewer({ jobId, outputFileId, activeJob, verification, onReset }) {
   const [zoom, setZoom] = useState(100);
   const [currentPage, setCurrentPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
@@ -239,6 +239,17 @@ export default function PdfCanvasViewer({ jobId, outputFileId, activeJob, onRese
               <span className="px-2 py-0.5 text-[10px] font-mono font-bold bg-cyan-950 text-cyan-300 border border-cyan-700/60 rounded">
                 {(activeJob?.config?.boxConfig?.gutterX === 0 || activeJob?.config?.gutter?.horizontal === 0) ? 'ZERO GAPS (BUTT-CUT)' : (activeJob?.config?.boxConfig?.gutterX ? `${activeJob.config.boxConfig.gutterX} MM DIE GAP` : 'ZERO GAPS (BUTT-CUT)')}
               </span>
+              {verification && (
+                <span className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded border ${
+                  verification.verified
+                    ? 'bg-emerald-950/90 text-emerald-300 border-emerald-600/60'
+                    : 'bg-amber-950/90 text-amber-300 border-amber-600/60'
+                }`}>
+                  {verification.verified
+                    ? `✓ QA VERIFIED (${verification.scaleIntegrity} • ${verification.totalPlacements} Ups • ${verification.paperEfficiencyPct}% Eff)`
+                    : `⚠ QA: ${verification.clippingCount} Clip / ${verification.overlapCount} Overlap`}
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-300 mt-0.5 font-mono">
               Job #{jobId ? jobId.slice(-6).toUpperCase() : 'N/A'} | Output ID: {outputFileId ? outputFileId.slice(-6) : 'N/A'}

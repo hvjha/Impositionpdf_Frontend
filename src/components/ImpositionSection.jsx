@@ -148,7 +148,7 @@ export function findMinimumSheetSize(reqW, reqH, preferredOrientation = 'PORTRAI
  * carton rotations (0° vs 90°), and N-up grid layouts (cols × rows) to automatically find
  * the highest paper-efficiency imposition with zero overflow for any newly uploaded carton.
  */
-export function findBestBoxImposition(effW, effH, gapMM = 3.0, marginMM = 6.35) {
+export function findBestBoxImposition(effW, effH, gapMM = 3.0, marginMM = 6.35, minCols = 0, minRows = 0) {
   const safeW = Math.max(10, parseFloat(effW) || 298);
   const safeH = Math.max(10, parseFloat(effH) || 234);
   const candidates = [];
@@ -221,6 +221,34 @@ export function findBestBoxImposition(effW, effH, gapMM = 3.0, marginMM = 6.35) 
       return a.sheetArea - b.sheetArea;
     });
     const best = candidates[0];
+    const requestedUps = (minCols > 0 && minRows > 0) ? (minCols * minRows) : 0;
+    if (requestedUps >= 2 && best.ups < requestedUps) {
+      const opt0W = Math.round((minCols * safeW + Math.max(0, minCols - 1) * gapMM + marginMM * 2) * 10) / 10;
+      const opt0H = Math.round((minRows * safeH + Math.max(0, minRows - 1) * gapMM + marginMM * 2) * 10) / 10;
+      const opt90W = Math.round((minCols * safeH + Math.max(0, minCols - 1) * gapMM + marginMM * 2) * 10) / 10;
+      const opt90H = Math.round((minRows * safeW + Math.max(0, minRows - 1) * gapMM + marginMM * 2) * 10) / 10;
+      const use90 = (opt90W + opt90H) < (opt0W + opt0H) - 1;
+      const fw = use90 ? opt90W : opt0W;
+      const fh = use90 ? opt90H : opt0H;
+      const fArea = fw * fh;
+      const fEff = (requestedUps * safeW * safeH) / fArea;
+      return {
+        name: 'CUSTOM',
+        label: `Custom (${fw} × ${fh} mm)`,
+        width: fw,
+        height: fh,
+        orientation: fw >= fh ? 'LANDSCAPE' : 'PORTRAIT',
+        pageRotation: use90 ? 90 : 0,
+        cols: minCols,
+        rows: minRows,
+        ups: requestedUps,
+        efficiency: fEff,
+        efficiencyPct: Math.round(fEff * 1000) / 10,
+        sheetArea: fArea,
+        isCustom: true
+      };
+    }
+
     const boxW = best.pageRotation === 90 ? safeH : safeW;
     const boxH = best.pageRotation === 90 ? safeW : safeH;
     const layoutW = best.cols * boxW + (best.cols - 1) * gapMM;
@@ -765,6 +793,7 @@ export default function ImpositionSection({
   const [sheetOrientation, setSheetOrientation] = useState('PORTRAIT'); // 'PORTRAIT' | 'LANDSCAPE'
   const [pageOrientation, setPageOrientation] = useState('AUTO'); // 'AUTO' | 'PORTRAIT' | 'LANDSCAPE'
   const [pageRotation, setPageRotation] = useState(0); // 0 | 90 | 180 | 270
+  const [showAdvancedControls, setShowAdvancedControls] = useState(false); // Simple UI by default
   const [fitMode, setFitMode] = useState('NONE'); // 'NONE' | 'SCALE_TO_FIT'
 
   // ─── Sheet Margins (Independent 4-Sided Machine Margins) ────────────────
@@ -1189,9 +1218,12 @@ export default function ImpositionSection({
       const isRotated = (parseInt(pageRotation, 10) || 0) === 90 || (parseInt(pageRotation, 10) || 0) === 270;
       const boxW = isRotated ? effectiveBoxDimensions.effH : effectiveBoxDimensions.effW;
       const boxH = isRotated ? effectiveBoxDimensions.effW : effectiveBoxDimensions.effH;
+      const shiftX_MM = (r > 1 && interlockMode === 'INTERLOCKING')
+        ? Math.abs(parseFloat(interlockShiftX) || 0) * (isInch ? 25.4 : 1)
+        : 0;
 
-      const layoutW = c * boxW + (c - 1) * gx;
-      const layoutH = r * boxH + (r - 1) * gy;
+      const layoutW = c * boxW + Math.max(0, c - 1) * gx + shiftX_MM;
+      const layoutH = r * boxH + Math.max(0, r - 1) * gy;
       reqW = Math.ceil((layoutW + ml + mr) * 10) / 10;
       reqH = Math.ceil((layoutH + mt + mb) * 10) / 10;
     } else {
@@ -1215,7 +1247,16 @@ export default function ImpositionSection({
     const currentW = parseFloat(sheetWidth) || 0;
     const currentH = parseFloat(sheetHeight) || 0;
     const fitsCurrent = currentW >= reqW - 0.5 && currentH >= reqH - 0.5;
-    const bestSheet = findMinimumSheetSize(reqW, reqH, sheetOrientation);
+    const bestSheet = sheetPreset === 'CUSTOM'
+      ? {
+        name: 'CUSTOM',
+        label: `Custom (${reqW} × ${reqH} mm)`,
+        width: reqW,
+        height: reqH,
+        orientation: reqW >= reqH ? 'LANDSCAPE' : 'PORTRAIT',
+        isCustom: true
+      }
+      : findMinimumSheetSize(reqW, reqH, sheetOrientation);
 
     return {
       reqW,
@@ -1244,7 +1285,11 @@ export default function ImpositionSection({
     sheetWidth,
     sheetHeight,
     sheetOrientation,
-    pageRotation
+    sheetPreset,
+    pageRotation,
+    pageOrientation,
+    interlockMode,
+    interlockShiftX
   ]);
 
   // Handler to select and apply the minimum sheet size where imposition is possible
@@ -1665,10 +1710,45 @@ export default function ImpositionSection({
       trimmedBot = trimmedTop;
     }
 
-    setTrimLeft(trimmedLeft);
-    setTrimRight(trimmedRight);
-    setTrimTop(trimmedTop);
-    setTrimBottom(trimmedBot);
+    const tLeftMM_raw = trimmedLeft * (isInch ? 25.4 : 1);
+    const tRightMM_raw = trimmedRight * (isInch ? 25.4 : 1);
+    const tTopMM_raw = trimmedTop * (isInch ? 25.4 : 1);
+    const tBotMM_raw = trimmedBot * (isInch ? 25.4 : 1);
+
+    let finalTLeftMM = tLeftMM_raw;
+    let finalTRightMM = tRightMM_raw;
+    let finalTTopMM = tTopMM_raw;
+    let finalTBotMM = tBotMM_raw;
+
+    if (pdfSource) {
+      try {
+        const tightRes = await computeExactShapeInterlock({
+          pdfSource,
+          trimMM: { left: tLeftMM_raw, top: tTopMM_raw, right: tRightMM_raw, bottom: tBotMM_raw },
+          pageRotation: 0,
+          gapMM: 0
+        });
+        if (tightRes?.extraTrim) {
+          const exL = tightRes.extraTrim.leftMM || 0;
+          const exR = tightRes.extraTrim.rightMM || 0;
+          const exT = tightRes.extraTrim.topMM || 0;
+          const exB = tightRes.extraTrim.bottomMM || 0;
+          if (exL > 2 || exR > 2 || exT > 2 || exB > 2) {
+            finalTLeftMM += exL;
+            finalTRightMM += exR;
+            finalTTopMM += exT;
+            finalTBotMM += exB;
+          }
+        }
+      } catch (err) {
+        console.warn('[TIGHT_PACK] Outer frame check skipped:', err);
+      }
+    }
+
+    setTrimLeft(Math.round(finalTLeftMM * factor * roundFactor) / roundFactor);
+    setTrimRight(Math.round(finalTRightMM * factor * roundFactor) / roundFactor);
+    setTrimTop(Math.round(finalTTopMM * factor * roundFactor) / roundFactor);
+    setTrimBottom(Math.round(finalTBotMM * factor * roundFactor) / roundFactor);
 
     // Set zero gap between individual box ups (butt-cut)
     setBoxGutterX(0);
@@ -1685,12 +1765,12 @@ export default function ImpositionSection({
     setMarginLeft(qMargin);
     setMarginRight(qMargin);
 
-    const effW = Math.max(1, Math.round((sourcePdfPageWidthMM - (trimmedLeft + trimmedRight) * (isInch ? 25.4 : 1)) * 10) / 10);
-    const effH = Math.max(1, Math.round((sourcePdfPageHeightMM - (trimmedTop + trimmedBot) * (isInch ? 25.4 : 1)) * 10) / 10);
+    const effW = Math.max(1, Math.round((sourcePdfPageWidthMM - (finalTLeftMM + finalTRightMM)) * 10) / 10);
+    const effH = Math.max(1, Math.round((sourcePdfPageHeightMM - (finalTTopMM + finalTBotMM)) * 10) / 10);
     const effWDisp = isInch ? `${(effW / 25.4).toFixed(2)}"` : `${effW} mm`;
     const effHDisp = isInch ? `${(effH / 25.4).toFixed(2)}"` : `${effH} mm`;
 
-    const best = findBestBoxImposition(effW, effH, 0, qMargin);
+    const best = findBestBoxImposition(effW, effH, 0, qMargin, boxCols, boxRows);
     if (best) {
       setBoxCols(best.cols);
       setBoxRows(best.rows);
@@ -1768,10 +1848,45 @@ export default function ImpositionSection({
       trimmedBot = trimmedTop;
     }
 
-    setTrimLeft(trimmedLeft);
-    setTrimRight(trimmedRight);
-    setTrimTop(trimmedTop);
-    setTrimBottom(trimmedBot);
+    const tLeftMM_raw = trimmedLeft * (isInch ? 25.4 : 1);
+    const tRightMM_raw = trimmedRight * (isInch ? 25.4 : 1);
+    const tTopMM_raw = trimmedTop * (isInch ? 25.4 : 1);
+    const tBotMM_raw = trimmedBot * (isInch ? 25.4 : 1);
+
+    let finalTLeftMM = tLeftMM_raw;
+    let finalTRightMM = tRightMM_raw;
+    let finalTTopMM = tTopMM_raw;
+    let finalTBotMM = tBotMM_raw;
+
+    if (pdfSource) {
+      try {
+        const tightRes = await computeExactShapeInterlock({
+          pdfSource,
+          trimMM: { left: tLeftMM_raw, top: tTopMM_raw, right: tRightMM_raw, bottom: tBotMM_raw },
+          pageRotation: 0,
+          gapMM: 0
+        });
+        if (tightRes?.extraTrim) {
+          const exL = tightRes.extraTrim.leftMM || 0;
+          const exR = tightRes.extraTrim.rightMM || 0;
+          const exT = tightRes.extraTrim.topMM || 0;
+          const exB = tightRes.extraTrim.bottomMM || 0;
+          if (exL > 2 || exR > 2 || exT > 2 || exB > 2) {
+            finalTLeftMM += exL;
+            finalTRightMM += exR;
+            finalTTopMM += exT;
+            finalTBotMM += exB;
+          }
+        }
+      } catch (err) {
+        console.warn('[TIGHT_3MM] Outer frame check skipped:', err);
+      }
+    }
+
+    setTrimLeft(Math.round(finalTLeftMM * factor * roundFactor) / roundFactor);
+    setTrimRight(Math.round(finalTRightMM * factor * roundFactor) / roundFactor);
+    setTrimTop(Math.round(finalTTopMM * factor * roundFactor) / roundFactor);
+    setTrimBottom(Math.round(finalTBotMM * factor * roundFactor) / roundFactor);
 
     // Exact uniform 3.0 mm (0.118") die gap in both X and Y
     const g3 = isInch ? 0.118 : 3.0;
@@ -1794,13 +1909,13 @@ export default function ImpositionSection({
     setMarginLeft(qMargin);
     setMarginRight(qMargin);
 
-    const effW = Math.max(1, Math.round((sourcePdfPageWidthMM - (trimmedLeft + trimmedRight) * (isInch ? 25.4 : 1)) * 10) / 10);
-    const effH = Math.max(1, Math.round((sourcePdfPageHeightMM - (trimmedTop + trimmedBot) * (isInch ? 25.4 : 1)) * 10) / 10);
+    const effW = Math.max(1, Math.round((sourcePdfPageWidthMM - (finalTLeftMM + finalTRightMM)) * 10) / 10);
+    const effH = Math.max(1, Math.round((sourcePdfPageHeightMM - (finalTTopMM + finalTBotMM)) * 10) / 10);
     const effWDisp = isInch ? `${(effW / 25.4).toFixed(2)}"` : `${effW} mm`;
     const effHDisp = isInch ? `${(effH / 25.4).toFixed(2)}"` : `${effH} mm`;
 
     // Automatically find the best grid (cols × rows), carton rotation (0°/90°), and press sheet
-    const best = findBestBoxImposition(effW, effH, 3.0, qMargin);
+    const best = findBestBoxImposition(effW, effH, 3.0, qMargin, boxCols, boxRows);
     if (best) {
       setBoxCols(best.cols);
       setBoxRows(best.rows);
@@ -1920,12 +2035,11 @@ export default function ImpositionSection({
     try {
       const shapeRes = await computeExactShapeInterlock({
         pdfSource,
-        thumbnailDataUrl: thumbnails?.[0] || null,
         sourceWidthMM: sourcePdfPageWidthMM,
         sourceHeightMM: sourcePdfPageHeightMM,
         trimMM: { left: tLeftMM, top: tTopMM, right: tRightMM, bottom: tBotMM },
         pageRotation: bestRot,
-        gapMM: 3.0
+        gapMM: 2.0
       });
       if (shapeRes) {
         nestY_MM = shapeRes.gutterY_MM;
@@ -1953,8 +2067,7 @@ export default function ImpositionSection({
     const nestYUnit = isInch ? Math.round((nestY_MM / 25.4) * 1000) / 1000 : Math.round(nestY_MM * 10) / 10;
     const shiftXUnit = isInch ? Math.round((shiftX_MM / 25.4) * 1000) / 1000 : Math.round(shiftX_MM * 10) / 10;
 
-    const g3 = isInch ? 0.118 : 3.0;
-    setBoxGutterX(g3);
+    setBoxGutterX(0);
     setBoxGutterY(nestYUnit);
     setBoxGuttersLinked(false);
     setInterlockShiftX(shiftXUnit);
@@ -1963,7 +2076,7 @@ export default function ImpositionSection({
     // Size final sheet tightly around the interlocked layout (zero leftover white space)
     const boxW = bestRot === 90 ? finalEffH : finalEffW;
     const boxH = bestRot === 90 ? finalEffW : finalEffH;
-    const layoutW = cols * boxW + (cols - 1) * 3.0 + (rows > 1 ? Math.abs(shiftX_MM) : 0);
+    const layoutW = cols * boxW + (rows > 1 ? Math.abs(shiftX_MM) : 0);
     const layoutH = rows * boxH + (rows - 1) * nestY_MM;
     const fitW = Math.round((layoutW + qMargin * 2) * 10) / 10;
     const fitH = Math.round((layoutH + qMargin * 2) * 10) / 10;
@@ -2450,8 +2563,20 @@ export default function ImpositionSection({
           </button>
         </div>
 
-        {/* Right: Printing Technology Setup Switcher */}
+        {/* Right: Simple/Advanced Toggle + Printing Technology Setup Switcher */}
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowAdvancedControls(prev => !prev)}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-mono font-bold transition-all border cursor-pointer ${showAdvancedControls
+              ? 'bg-amber-500/20 text-amber-300 border-amber-400/60 shadow-sm'
+              : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/25'
+              }`}
+            title="Toggle between clean Simple UI and full Advanced Prepress controls"
+          >
+            <Sliders className="w-3.5 h-3.5" />
+            <span>{showAdvancedControls ? 'Advanced UI' : 'Simple UI'}</span>
+          </button>
           <button
             type="button"
             onClick={() => handleSelectPressTechnology('OFFSET')}
@@ -2477,15 +2602,48 @@ export default function ImpositionSection({
         </div>
       </div>
 
-      {/* ─── Non-Tech Operator Quick-Bar: Press Sheet & UPS Yield Selector ─── */}
+      {/* ─── Non-Tech Operator Quick-Bar: 1-Click Modes + Generate CTA ─── */}
       {(partMode === 'BOX' || partMode === 'COVER') && (
         <div className="flex flex-wrap items-center justify-between gap-2.5 p-3 rounded-2xl bg-gradient-to-r from-[#101726] via-[#141F32] to-[#101726] border border-cyan-500/40 shadow-xl">
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-[11px] font-mono font-bold text-cyan-300 uppercase tracking-wider flex items-center gap-1.5 shrink-0">
-              <Zap className="w-4 h-4 text-cyan-400" />
-              Sheet & UPS Yield:
-            </span>
-            <div className="flex items-center gap-1.5 flex-wrap">
+            {partMode === 'BOX' && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleTightenCadPack}
+                  disabled={detectingMargins}
+                  className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-mono text-xs font-extrabold flex items-center gap-1.5 shadow-md shadow-emerald-500/20 transition-all cursor-pointer disabled:opacity-50"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Zero Gap (Butt-Cut)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTightFit3mm}
+                  disabled={detectingMargins}
+                  className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-mono text-xs font-bold flex items-center gap-1.5 shadow-md shadow-cyan-500/20 transition-all cursor-pointer disabled:opacity-50"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>3.0 mm Die Gap</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAutoCADInterlock}
+                  disabled={detectingMargins}
+                  className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-mono text-xs font-bold flex items-center gap-1.5 shadow-md shadow-indigo-500/20 transition-all cursor-pointer disabled:opacity-50"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>180° Interlock</span>
+                </button>
+              </div>
+            )}
+            {(partMode !== 'BOX' || showAdvancedControls) && (
+              <>
+                <span className="text-[11px] font-mono font-bold text-cyan-300 uppercase tracking-wider flex items-center gap-1.5 shrink-0">
+                  <Zap className="w-4 h-4 text-cyan-400" />
+                  Sheet & UPS Yield:
+                </span>
+                <div className="flex items-center gap-1.5 flex-wrap">
               {[
                 { name: '20×23"', label: '20×23"', ups: '2/4/5 UPS', badge: 'Max Utility', w: 508, h: 584.2, cols: 2, rows: 2 },
                 { name: '20×26"', label: '20×26"', ups: '4/5 UPS', badge: 'Mid Sheet', w: 508, h: 660.4, cols: 2, rows: 2 },
@@ -2530,7 +2688,9 @@ export default function ImpositionSection({
                   </button>
                 );
               })}
-            </div>
+                </div>
+              </>
+            )}
           </div>
 
           {/* 1-Click Generate Output Action */}
@@ -2792,7 +2952,9 @@ export default function ImpositionSection({
                 </div>
               </div>
 
-              {/* Box Style Presets */}
+              {/* Box Style Presets & 3D Dimensions (Advanced) */}
+              {showAdvancedControls && (
+                <>
               <div>
                 <label className="text-[11px] font-mono text-slate-300 font-bold block mb-1.5">Box Design Style</label>
                 <div className="grid grid-cols-2 gap-2">
@@ -2995,6 +3157,8 @@ export default function ImpositionSection({
                   </span>
                 </div>
               </div>
+                </>
+              )}
 
               {/* N-Up Grid & Interlocking Dutch Layout */}
               <div className="p-3 rounded-xl bg-[#10141D] border border-[#233045] space-y-2.5">
@@ -3240,7 +3404,7 @@ export default function ImpositionSection({
                 </div>
 
                 {/* Flap Nesting Shift X & Y (for Interlocking Alignment) */}
-                {interlockMode !== 'STANDARD' && (
+                {showAdvancedControls && interlockMode !== 'STANDARD' && (
                   <div className="p-2.5 rounded-lg bg-[#10141D] border border-[#233045] space-y-2">
                     <label className="text-[10px] font-mono text-cyan-400 block uppercase font-semibold">
                       Interlocking Flap Nesting Shift
@@ -3292,6 +3456,7 @@ export default function ImpositionSection({
                 </p>
 
                 {/* Quick Packaging Sheet Presets with Green / Light Green / Light Yellow Visual Ranking */}
+                {showAdvancedControls && (
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
                     <span className="text-[9px] font-mono text-slate-400 block font-semibold uppercase">Quick Sheet Presets:</span>
@@ -3349,6 +3514,7 @@ export default function ImpositionSection({
                     })}
                   </div>
                 </div>
+                )}
 
                 {/* Sheet Selector Dropdown & Orientation & Margins Action */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
@@ -3415,7 +3581,9 @@ export default function ImpositionSection({
                 </div>
               </div>
 
-              {/* ─── In-Between Box Gap & Spacing (Horizontal & Vertical Whitespace Trimming) ─── */}
+              {/* ─── In-Between Box Gap & Spacing + Artwork Trim (Advanced) ─── */}
+              {showAdvancedControls && (
+              <>
               <div className="p-3.5 rounded-xl bg-[#0D131F] border border-cyan-500/40 space-y-3 shadow-lg shadow-cyan-950/20">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5">
@@ -3493,12 +3661,7 @@ export default function ImpositionSection({
 
                   <button
                     type="button"
-                    onClick={() => {
-                      const val = packagingUnit === 'inch' ? 0.118 : 3.0;
-                      handleBoxGutterXChange(val);
-                      handleBoxGutterYChange(val);
-                      setBoxGuttersLinked(true);
-                    }}
+                    onClick={handleTightFit3mm}
                     className={`px-3 py-1 rounded-lg font-mono text-[10px] font-bold border transition-all cursor-pointer shadow-sm flex items-center gap-1.5 ${Math.abs(parseFloat(boxGutterX) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01 &&
                         Math.abs(parseFloat(boxGutterY) - (packagingUnit === 'inch' ? 0.118 : 3.0)) < 0.01
                         ? 'bg-gradient-to-r from-emerald-600 to-cyan-600 text-white border-emerald-400 shadow-emerald-600/40 font-extrabold'
@@ -3512,10 +3675,7 @@ export default function ImpositionSection({
 
                   <button
                     type="button"
-                    onClick={() => {
-                      handleBoxGutterXChange(0);
-                      handleBoxGutterYChange(0);
-                    }}
+                    onClick={handleTightenCadPack}
                     className="px-2 py-1 rounded-lg bg-[#141C2A] hover:bg-[#1E293B] text-slate-300 font-mono text-[10px] border border-[#233045] transition-all cursor-pointer"
                   >
                     0.00{packagingUnit === 'inch' ? '"' : 'mm'} (Butt-Cut)
@@ -4399,6 +4559,8 @@ export default function ImpositionSection({
                   </div>
                 </div>
               </div>
+              </>
+              )}
 
               {/* Box Efficiency & Required Sheets Card */}
               <div className="p-3.5 rounded-xl bg-gradient-to-r from-emerald-950/60 to-teal-950/40 border border-emerald-500/40 space-y-2">
@@ -4418,7 +4580,9 @@ export default function ImpositionSection({
             </div>
           )}
 
-          {/* ─── 1. Press Sheet Setup ─────────────────────────────────────── */}
+          {/* ─── 1. Press Sheet Setup (Book/Cover or Advanced Box) ─────────────────────────────────────── */}
+          {(partMode !== 'BOX' || showAdvancedControls) && (
+          <>
           <div className="bg-[#141C2A] border border-[#233045] rounded-2xl p-4 shadow-xl space-y-3.5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -5250,6 +5414,8 @@ export default function ImpositionSection({
               </div>
             </>
           )}
+          </>
+          )}
         </div>
 
         {/* ═══════════════════════════════════════════════════════════════════
@@ -5384,6 +5550,7 @@ export default function ImpositionSection({
         <div className="lg:col-span-3 xl:col-span-3 space-y-3 max-h-[calc(100vh-130px)] overflow-y-auto pl-1">
 
           {/* Multi-Signature Pagination & Intelligence Bar */}
+          {(partMode !== 'BOX' || totalSignatures > 1 || showAdvancedControls) && (
           <div className="glass-panel border border-white/10 rounded-2xl p-3.5 shadow-xl space-y-2.5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5">
@@ -5446,6 +5613,7 @@ export default function ImpositionSection({
               </button>
             </div>
           </div>
+          )}
 
           {/* ─── Production Marks Checkboxes ──────────────────────────────── */}
           <div className="glass-panel border border-white/10 rounded-2xl p-3.5 shadow-xl space-y-2.5">
@@ -5634,6 +5802,7 @@ export default function ImpositionSection({
           </div>
 
           {/* ─── Production Specs Summary ─────────────────────────────────── */}
+          {showAdvancedControls && (
           <div className="glass-card rounded-2xl p-3 border border-white/10 space-y-1.5 text-xs font-mono">
             <div className="flex items-center justify-between text-slate-400">
               <span>Sheet Stock:</span>
@@ -5699,6 +5868,7 @@ export default function ImpositionSection({
               )}
             </div>
           </div>
+          )}
 
           {/* ─── Error Display ────────────────────────────────────────────── */}
           {error && (

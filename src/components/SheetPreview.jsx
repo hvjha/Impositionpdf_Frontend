@@ -785,7 +785,7 @@ export default function SheetPreview({
     const printableH = Math.max(0, sh - mt - mb);
 
     const isBox = partMode === 'BOX';
-    const isInch = boxParams?.unit === 'inch' || (boxParams?.length && parseFloat(boxParams.length) < 20) || (sw / 25.4 >= 10);
+    const isInch = boxParams?.unit === 'inch';
     
     // Determine effective box dimensions (trimmed footprint - prioritizing exact trimmed dieline)
     const vpW = pageViewports?.[0]?.widthMM;
@@ -822,7 +822,10 @@ export default function SheetPreview({
 
         let shiftX = 0;
         let shiftY = 0;
-        if (rot === 180) {
+        const isFlippedInterlock =
+          (interlockMode === 'INTERLOCKING' || interlockMode === 'DUTCH') &&
+          ((r === 1 && c > 1) ? (col % 2 === 1) : (row % 2 === 1));
+        if (isFlippedInterlock) {
           const rawSX = parseFloat(boxParams?.interlockShiftX || 0);
           const rawSY = parseFloat(boxParams?.interlockShiftY || 0);
           shiftX = isInch ? rawSX * 25.4 : rawSX;
@@ -862,12 +865,17 @@ export default function SheetPreview({
 
         // Determine this artwork's true physical dimensions
         const pageIdx = assignedPage ? assignedPage - 1 : 0;
-        const rawW = pageViewports?.[pageIdx]?.widthMM 
-          || boxParams?.gangFiles?.[pageIdx]?.widthMM 
-          || effBoxW_mm;
-        const rawH = pageViewports?.[pageIdx]?.heightMM 
-          || boxParams?.gangFiles?.[pageIdx]?.heightMM 
-          || effBoxH_mm;
+        const isMultiSource = Boolean(
+          (multiPageGang && parseInt(totalPages, 10) > 1) ||
+          boxParams?.isGangJob ||
+          (boxParams?.gangFiles?.length > 1)
+        );
+        const rawW = isMultiSource
+          ? (pageViewports?.[pageIdx]?.widthMM || boxParams?.gangFiles?.[pageIdx]?.widthMM || effBoxW_mm)
+          : effBoxW_mm;
+        const rawH = isMultiSource
+          ? (pageViewports?.[pageIdx]?.heightMM || boxParams?.gangFiles?.[pageIdx]?.heightMM || effBoxH_mm)
+          : effBoxH_mm;
 
         const isCellRot = rot === 90 || rot === 270;
         const itemW = isCellRot ? rawH : rawW;
@@ -915,7 +923,10 @@ export default function SheetPreview({
     for (let j = 1; j < c; j++) {
       colStartX[j] = colStartX[j - 1] + colWidths[j - 1] + gx;
     }
-    const layoutW_calc = colStartX[c - 1] + colWidths[c - 1];
+    const rawInterlockSX = (interlockMode === 'INTERLOCKING' || interlockMode === 'DUTCH') && (r > 1 || c > 1)
+      ? (isInch ? (parseFloat(boxParams?.interlockShiftX || 0) * 25.4) : (parseFloat(boxParams?.interlockShiftX || 0)))
+      : 0;
+    const layoutW_calc = colStartX[c - 1] + colWidths[c - 1] + Math.abs(rawInterlockSX);
 
     const rowStartY = [0];
     for (let k = 1; k < r; k++) {
@@ -935,11 +946,14 @@ export default function SheetPreview({
       // Center within its slot cell
       const baseCellX = slotX + Math.max(0, (colWidths[cm.col] - cm.itemW) / 2);
       const baseCellY = slotY + Math.max(0, (rowHeights[cm.row] - cm.itemH) / 2);
+      const effShiftX = rawInterlockSX < 0
+        ? (cm.shiftX !== 0 ? 0 : Math.abs(rawInterlockSX))
+        : cm.shiftX;
 
       return {
         row: cm.row,
         col: cm.col,
-        x: baseCellX + cm.shiftX + cm.upOffsetX,
+        x: baseCellX + effShiftX + cm.upOffsetX,
         y: baseCellY - cm.shiftY + cm.upOffsetY,
         w: cm.itemW,
         h: cm.itemH,
@@ -2139,8 +2153,8 @@ export default function SheetPreview({
 
                         {/* PDF Artwork Image (Cropped to exact dieline boundary & rotated for interlocking) */}
                         {hasArtwork && (() => {
-                          const srcW = cell.rawW || pageViewports?.[cell.page - 1]?.widthMM || pageViewports?.[0]?.widthMM || cell.w;
-                          const srcH = cell.rawH || pageViewports?.[cell.page - 1]?.heightMM || pageViewports?.[0]?.heightMM || cell.h;
+                          const srcW = pageViewports?.[cell.page - 1]?.widthMM || pageViewports?.[0]?.widthMM || boxParams?.gangFiles?.[cell.page - 1]?.widthMM || cell.rawW || cell.w;
+                          const srcH = pageViewports?.[cell.page - 1]?.heightMM || pageViewports?.[0]?.heightMM || boxParams?.gangFiles?.[cell.page - 1]?.heightMM || cell.rawH || cell.h;
                           const cropL = parseFloat(boxParams?.cropLeftMM ?? boxParams?.trimLeftMM) || 0;
                           const cropT = parseFloat(boxParams?.cropTopMM ?? boxParams?.trimTopMM) || 0;
                           const cropR = parseFloat(boxParams?.cropRightMM ?? boxParams?.trimRightMM) || 0;
@@ -2149,6 +2163,12 @@ export default function SheetPreview({
                           const viewH = Math.max(10, srcH - cropT - cropB);
                           const hasCrop = (cropL > 0 || cropT > 0 || cropR > 0 || cropB > 0) && (viewW < srcW - 2 || viewH < srcH - 2);
 
+                          const isVisRot90 = cell.rot === 90 || cell.rot === 270;
+                          const drawW = isVisRot90 ? cell.h : cell.w;
+                          const drawH = isVisRot90 ? cell.w : cell.h;
+                          const drawX = isVisRot90 ? (cx - drawW / 2) : (pad + cell.x);
+                          const drawY = isVisRot90 ? (cy - drawH / 2) : (pad + cell.y);
+
                           return (
                             <g
                               transform={cell.rot ? `rotate(${cell.rot} ${cx} ${cy})` : undefined}
@@ -2156,10 +2176,10 @@ export default function SheetPreview({
                             >
                               {hasCrop ? (
                                 <svg
-                                  x={pad + cell.x}
-                                  y={pad + cell.y}
-                                  width={cell.w}
-                                  height={cell.h}
+                                  x={drawX}
+                                  y={drawY}
+                                  width={drawW}
+                                  height={drawH}
                                   viewBox={`${cropL} ${cropT} ${viewW} ${viewH}`}
                                   preserveAspectRatio="none"
                                 >
@@ -2175,10 +2195,10 @@ export default function SheetPreview({
                               ) : (
                                 <image
                                   href={thumbUrl}
-                                  x={pad + cell.x}
-                                  y={pad + cell.y}
-                                  width={cell.w}
-                                  height={cell.h}
+                                  x={drawX}
+                                  y={drawY}
+                                  width={drawW}
+                                  height={drawH}
                                   preserveAspectRatio="none"
                                 />
                               )}

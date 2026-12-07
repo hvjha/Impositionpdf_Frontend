@@ -40,8 +40,6 @@ export default function MultiFileGangModal({
   analysisData = null,
   initialGangFiles = null
 }) {
-  if (!isOpen) return null;
-
   // ─── Packaging & Commercial Press Sheet Presets ─────────────────────────────
   const SHEET_PRESETS = [
     { name: 'Auto-Fit Sheet', width: 900, height: 750, desc: 'Exact tight fit to placed artworks (0% Waste)' },
@@ -985,7 +983,8 @@ export default function MultiFileGangModal({
 
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
-    return () => {
+
+  return () => {
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
@@ -1169,6 +1168,8 @@ export default function MultiFileGangModal({
     onClose();
   };
 
+  if (!isOpen) return null;
+
   return (
     <div 
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-3 sm:p-5 overflow-y-auto"
@@ -1294,7 +1295,8 @@ export default function MultiFileGangModal({
                 {presetEvaluations.map((p) => {
                   const isSelected = selectedPresetName === p.name;
                   const isWinning = bestUtilityPreset?.name === p.name;
-                  return (
+
+  return (
                     <button
                       key={p.name}
                       type="button"
@@ -1376,7 +1378,8 @@ export default function MultiFileGangModal({
               <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
                 {files.map((file, idx) => {
                   const currentRot = gangRotations[idx] !== undefined ? gangRotations[idx] : (activePositions[idx]?.rot || 0);
-                  return (
+
+  return (
                     <div
                       key={file.id}
                       className={`p-2.5 rounded-xl bg-[#10141D] border ${file.borderClass} space-y-2 relative transition-all`}
@@ -1713,7 +1716,8 @@ export default function MultiFileGangModal({
                     // Real PDF page thumbnail from backend
                     const thumb = thumbnails?.[idx] || thumbnails?.[pos.fileIndex] || thumbnails?.[0];
 
-                    return (
+
+  return (
                       <g
                         key={`gang-box-${idx}`}
                         transform={indRot ? `rotate(${indRot} ${cx} ${cy})` : undefined}

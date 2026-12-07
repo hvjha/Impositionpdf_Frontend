@@ -207,7 +207,35 @@ export async function checkBackendHealth() {
     if (!response.ok) return false;
     const data = await response.json();
     return data.success;
-  } catch (err) {
+  } catch {
     return false;
+  }
+}
+
+/**
+ * Ask Prepress RAG Copilot
+ */
+export async function askPrepressCopilot(question, jobContext = {}) {
+  const response = await fetch(`${API_BASE_URL}/ai/ask`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ question, jobContext })
+  });
+  return response.json();
+}
+
+/**
+ * Get Live Prepress Job Recommendations
+ */
+export async function getPrepressRecommendations(jobContext = {}) {
+  try {
+    const response = await fetch(`${API_BASE_URL}/ai/recommend`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jobContext })
+    });
+    return response.json();
+  } catch {
+    return { success: false, recommendations: [] };
   }
 }

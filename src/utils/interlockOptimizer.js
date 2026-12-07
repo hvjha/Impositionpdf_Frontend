@@ -8,19 +8,14 @@ if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
 
 /**
  * Computes the exact 2D silhouette-nesting interlock (180° alternating row) for any
- * carton PDF (including hollow white dielines with outer border frames or dimension arrows)
+ * carton PDF (including hollow white dielines with thin 0.25pt strokes and outer border frames)
  * so that protruding tuck flaps nest into opposing empty valleys with `gapMM` clearance.
- *
- * Uses per-row horizontal span silhouette (stripping thin outer border lines) so:
- * - Hollow white carton interiors are always solid (never overlap carton bodies)
- * - Outer rectangular CAD frames never block the open valleys
- * - Automatically selects DIRECT (shiftX = 0) for RTE or SHUFFLED (shiftX != 0) for STE
  */
 export async function computeExactShapeInterlock({
   pdfSource,
   trimMM = { left: 0, top: 0, right: 0, bottom: 0 },
   pageRotation = 0,
-  gapMM = 0
+  gapMM = 2.0
 }) {
   if (!pdfSource) return null;
 
@@ -44,11 +39,12 @@ export async function computeExactShapeInterlock({
   const pdf = await loadingTask.promise;
   const page = await pdf.getPage(1);
 
-  // Render at 1 px = 1 mm (1 pt = 25.4 / 72 mm)
+  // Render at 2 px = 1 mm so thin 0.25pt/0.5pt CAD dieline strokes are never lost to anti-aliasing
+  const pxPerMM = 2;
   const mmPerPt = 25.4 / 72;
-  const viewport = page.getViewport({ scale: mmPerPt });
-  const fullW = Math.max(10, Math.round(viewport.width));
-  const fullH = Math.max(10, Math.round(viewport.height));
+  const viewport = page.getViewport({ scale: mmPerPt * pxPerMM });
+  const fullW = Math.max(20, Math.round(viewport.width));
+  const fullH = Math.max(20, Math.round(viewport.height));
 
   const canvas = document.createElement('canvas');
   canvas.width = fullW;
@@ -60,11 +56,11 @@ export async function computeExactShapeInterlock({
   await page.render({ canvasContext: ctx, viewport }).promise;
   const imgData = ctx.getImageData(0, 0, fullW, fullH).data;
 
-  // Crop to trimmed artwork bounds
-  const x0 = Math.max(0, Math.min(fullW - 10, Math.round(trimMM.left || 0)));
-  const y0 = Math.max(0, Math.min(fullH - 10, Math.round(trimMM.top || 0)));
-  const x1 = Math.max(x0 + 10, Math.min(fullW, fullW - Math.round(trimMM.right || 0)));
-  const y1 = Math.max(y0 + 10, Math.min(fullH, fullH - Math.round(trimMM.bottom || 0)));
+  // Crop to trimmed artwork bounds (in 2px/mm coordinates)
+  const x0 = Math.max(0, Math.min(fullW - 20, Math.round((trimMM.left || 0) * pxPerMM)));
+  const y0 = Math.max(0, Math.min(fullH - 20, Math.round((trimMM.top || 0) * pxPerMM)));
+  const x1 = Math.max(x0 + 20, Math.min(fullW, fullW - Math.round((trimMM.right || 0) * pxPerMM)));
+  const y1 = Math.max(y0 + 20, Math.min(fullH, fullH - Math.round((trimMM.bottom || 0) * pxPerMM)));
 
   const cropW = x1 - x0;
   const cropH = y1 - y0;
@@ -72,7 +68,7 @@ export async function computeExactShapeInterlock({
   const W = isRot90 ? cropH : cropW;
   const H = isRot90 ? cropW : cropH;
 
-  // 1. Build raw stroke/artwork mask
+  // 1. Build raw stroke/artwork mask (generous threshold 248 catches anti-aliased 0.25pt strokes)
   const raw = new Uint8Array(W * H);
   for (let cy = 0; cy < cropH; cy++) {
     for (let cx = 0; cx < cropW; cx++) {
@@ -81,7 +77,7 @@ export async function computeExactShapeInterlock({
       const g = imgData[srcIdx + 1];
       const b = imgData[srcIdx + 2];
       const a = imgData[srcIdx + 3];
-      if (a > 20 && (r < 242 || g < 242 || b < 242)) {
+      if (a > 15 && (r < 248 || g < 248 || b < 248)) {
         let tx = cx;
         let ty = cy;
         if (pageRotation === 90) {
@@ -100,8 +96,8 @@ export async function computeExactShapeInterlock({
   }
 
   // 2. Strip outer perimeter CAD frame lines (thin lines spanning >80% near top/bottom/left/right edges)
-  const bandY = Math.min(15, Math.floor(H * 0.06));
-  const bandX = Math.min(15, Math.floor(W * 0.06));
+  const bandY = Math.min(30, Math.floor(H * 0.06));
+  const bandX = Math.min(30, Math.floor(W * 0.06));
   for (let y = 0; y < H; y++) {
     if (y < bandY || y >= H - bandY) {
       let cnt = 0;
@@ -122,39 +118,44 @@ export async function computeExactShapeInterlock({
   }
 
   // 3. Build per-row solid silhouette intervals [rowLeft[y], rowRight[y]]
-  //    Merge pixels within <= 8px into clusters, and discard isolated < 22px annotation/arrow
-  //    specks in open valleys when a real flap/panel (>= 22px) exists on that row.
+  //    Keep ANY pixel on row y that is either part of a horizontal segment (>= 4px)
+  //    OR part of a vertical/diagonal stroke (present on at least one neighbor row y±1..y±2 within ±2px).
+  //    This preserves 1px vertical walls of hollow cartons while ignoring isolated 1px specks!
   const rowLeft = new Int32Array(H).fill(-1);
   const rowRight = new Int32Array(H).fill(-1);
 
-  for (let y = 0; y < H; y++) {
-    const clusters = [];
-    let cStart = -1;
-    let cEnd = -1;
-    for (let x = 0; x < W; x++) {
-      if (raw[y * W + x]) {
-        if (cStart === -1) {
-          cStart = x;
-          cEnd = x;
-        } else if (x - cEnd <= 8) {
-          cEnd = x;
-        } else {
-          clusters.push([cStart, cEnd]);
-          cStart = x;
-          cEnd = x;
-        }
+  const hasVerticalSupport = (x, y) => {
+    for (let dy = -2; dy <= 2; dy++) {
+      if (dy === 0) continue;
+      const ny = y + dy;
+      if (ny < 0 || ny >= H) continue;
+      for (let dx = -2; dx <= 2; dx++) {
+        const nx = x + dx;
+        if (nx >= 0 && nx < W && raw[ny * W + nx]) return true;
       }
     }
-    if (cStart !== -1) clusters.push([cStart, cEnd]);
-    if (clusters.length === 0) continue;
+    return false;
+  };
 
-    // Keep all real carton clusters >= 5px wide (preserves rounded flap tips & 20mm glue tabs;
-    // only strips 1-4px isolated border/arrow specks)
-    const valid = clusters.filter(([s, e]) => (e - s + 1) >= 5);
-    if (valid.length === 0) continue;
-
-    rowLeft[y] = valid[0][0];
-    rowRight[y] = valid[valid.length - 1][1];
+  for (let y = 0; y < H; y++) {
+    let firstX = -1;
+    let lastX = -1;
+    let run = 0;
+    for (let x = 0; x < W; x++) {
+      if (raw[y * W + x]) {
+        run++;
+        if (run >= 4 || hasVerticalSupport(x, y)) {
+          if (firstX === -1) firstX = x;
+          lastX = x;
+        }
+      } else {
+        run = 0;
+      }
+    }
+    if (firstX !== -1 && lastX >= firstX) {
+      rowLeft[y] = firstX;
+      rowRight[y] = lastX;
+    }
   }
 
   // Tight bounds of the silhouette
@@ -175,18 +176,18 @@ export async function computeExactShapeInterlock({
       interlockType: 'DIRECT',
       savedPerRowMM: 0,
       extraTrim: { leftMM: 0, rightMM: 0, topMM: 0, bottomMM: 0 },
-      widthMM: W,
-      heightMM: H
+      widthMM: Math.round(W / pxPerMM),
+      heightMM: Math.round(H / pxPerMM)
     };
   }
 
   const sW = sMaxX - sMinX + 1;
   const sH = sMaxY - sMinY + 1;
   const extraTrim = {
-    leftMM: sMinX,
-    rightMM: Math.max(0, (W - 1) - sMaxX),
-    topMM: sMinY,
-    bottomMM: Math.max(0, (H - 1) - sMaxY)
+    leftMM: Math.round((sMinX / pxPerMM) * 10) / 10,
+    rightMM: Math.round((Math.max(0, (W - 1) - sMaxX) / pxPerMM) * 10) / 10,
+    topMM: Math.round((sMinY / pxPerMM) * 10) / 10,
+    bottomMM: Math.round((Math.max(0, (H - 1) - sMaxY) / pxPerMM) * 10) / 10
   };
 
   // Normalized row intervals A_left[y], A_right[y] in [0..sW-1, 0..sH-1]
@@ -200,7 +201,7 @@ export async function computeExactShapeInterlock({
     }
   }
 
-  // 180°-rotated row intervals B_left[y], B_right[y]
+  // 180° rotated silhouette B (flipped in both X and Y)
   const bLeft = new Int32Array(sH).fill(-1);
   const bRight = new Int32Array(sH).fill(-1);
   for (let y = 0; y < sH; y++) {
@@ -211,7 +212,7 @@ export async function computeExactShapeInterlock({
     }
   }
 
-  const pad = Math.ceil(gapMM);
+  const pad = Math.max(0, Math.ceil(gapMM * pxPerMM));
 
   // Fast exact 1D-interval overlap check per row (checks vertical clearance `pad` too!)
   const findMinDyForShift = (shiftX, capDy) => {
@@ -229,7 +230,6 @@ export async function computeExactShapeInterlock({
         const ayMax = Math.min(sH - 1, by + dy + pad);
         for (let ay = ayMin; ay <= ayMax; ay++) {
           if (aLeft[ay] === -1) continue;
-          // Intervals [aLeft[ay] - pad, aRight[ay] + pad] and [bl, br] overlap?
           if (br > aLeft[ay] - pad && bl < aRight[ay] + pad) {
             collides = true;
             break;
@@ -244,7 +244,7 @@ export async function computeExactShapeInterlock({
 
   // 4. Test DIRECT interlock first (shiftX = 0)
   const directDy = findMinDyForShift(0, sH + pad);
-  const savedDirect = Math.max(0, (sH + gapMM) - directDy);
+  const savedDirectMM = Math.max(0, ((sH + pad) - directDy) / pxPerMM);
 
   let bestDy = directDy;
   let bestShiftX = 0;
@@ -254,7 +254,7 @@ export async function computeExactShapeInterlock({
   let bestShuffledDy = directDy;
   let bestShuffledShiftX = 0;
 
-  for (let s = 4; s <= maxShift; s += 4) {
+  for (let s = 4 * pxPerMM; s <= maxShift; s += 4 * pxPerMM) {
     for (const shiftX of [s, -s]) {
       const dy = findMinDyForShift(shiftX, bestShuffledDy);
       if (dy < bestShuffledDy) {
@@ -264,22 +264,23 @@ export async function computeExactShapeInterlock({
     }
   }
 
-  const savedShuffled = Math.max(0, (sH + gapMM) - bestShuffledDy);
-  if (savedDirect < 8 && savedShuffled >= savedDirect + 8) {
+  const savedShuffledMM = Math.max(0, ((sH + pad) - bestShuffledDy) / pxPerMM);
+  if (savedDirectMM < 8 && savedShuffledMM >= savedDirectMM + 8) {
     bestDy = bestShuffledDy;
     bestShiftX = bestShuffledShiftX;
   }
 
-  const gutterY_MM = Math.round((bestDy - sH) * 10) / 10;
-  const savedPerRowMM = Math.max(0, Math.round(((sH + gapMM) - bestDy) * 10) / 10);
+  const gutterY_MM = Math.round(((bestDy - sH) / pxPerMM) * 10) / 10;
+  const shiftX_MM = Math.round((bestShiftX / pxPerMM) * 10) / 10;
+  const savedPerRowMM = Math.max(0, Math.round((((sH + pad) - bestDy) / pxPerMM) * 10) / 10);
 
   return {
     gutterY_MM,
-    shiftX_MM: bestShiftX,
-    interlockType: bestShiftX === 0 ? 'DIRECT' : 'SHUFFLED',
+    shiftX_MM,
+    interlockType: shiftX_MM === 0 ? 'DIRECT' : 'SHUFFLED',
     savedPerRowMM,
     extraTrim,
-    widthMM: sW,
-    heightMM: sH
+    widthMM: Math.round((sW / pxPerMM) * 10) / 10,
+    heightMM: Math.round((sH / pxPerMM) * 10) / 10
   };
 }

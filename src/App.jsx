@@ -16,6 +16,7 @@ const LoginView = lazy(() => import('./components/LoginView'));
 const HistoryModal = lazy(() => import('./components/HistoryModal'));
 const KeylineStudioSection = lazy(() => import('./components/KeylineStudioSection'));
 const MultiFileGangModal = lazy(() => import('./components/MultiFileGangModal'));
+const PrepressCopilot = lazy(() => import('./components/PrepressCopilot'));
 
 // Premium Skeleton Fallback Loader
 function PrepressSuspenseFallback({ label = "Loading workflow module..." }) {
@@ -431,6 +432,7 @@ export default function App() {
                     jobId={activeJob.jobId}
                     outputFileId={latestOutputFileId || activeJob.outputFileId || impositionData?.outputFileId}
                     activeJob={activeJob}
+                    verification={impositionData?.verification || null}
                     onReset={handleReset}
                   />
                 )}
@@ -442,6 +444,15 @@ export default function App() {
 
       {/* Telemetry Log Drawer */}
       <ConsoleDrawer logs={logs} />
+
+      {/* Prepress RAG Copilot */}
+      <Suspense fallback={null}>
+        <PrepressCopilot
+          activeJob={activeJob}
+          analysisData={analysisData}
+          impositionData={impositionData}
+        />
+      </Suspense>
 
       {/* Footer */}
       <Footer />
